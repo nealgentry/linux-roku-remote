@@ -11,11 +11,17 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 from roku_remote.backend.api import RemoteBackend, default_backend
 from roku_remote.backend.errors import RokuError
-from roku_remote.backend.models import ChannelInfo, DeviceOverview, FoundDeviceSummary, RemoteSnapshot
+from roku_remote.backend.models import (
+    ChannelInfo,
+    DeviceOverview,
+    FoundDeviceSummary,
+    RemoteSnapshot,
+    YoutubeVideoInfo,
+)
 from roku_remote.frontend.worker import run_in_thread
 
 CSS_PATH = Path(__file__).with_name("style.css")
@@ -39,12 +45,15 @@ class RemoteWindow(Adw.ApplicationWindow):
         self._updating_parent = False
         self._group_ids: set[str] = set()
         self._updating_group = False
+        self._updating_youtube = False
+        self._youtube_videos: tuple[YoutubeVideoInfo, ...] = ()
         self._load_css()
         self._build_ui()
         self._bind_keys()
         GLib.idle_add(self._startup, initial_address)
         GLib.timeout_add(POLL_MS, self._poll)
         GLib.timeout_add(WATCH_MS, self._watch_playback)
+        GLib.timeout_add(1000, self._poll_google_sign_in)
 
     def _load_css(self) -> None:
         provider = Gtk.CssProvider()
@@ -89,10 +98,12 @@ class RemoteWindow(Adw.ApplicationWindow):
         remote_page = self.stack.add_titled(self._build_remote_page(), "remote", "Remote")
         devices_page = self.stack.add_titled(self._build_devices_page(), "devices", "Devices")
         channels_page = self.stack.add_titled(self._build_channels_page(), "channels", "Channels")
+        youtube_page = self.stack.add_titled(self._build_youtube_page(), "youtube", "YouTube")
         parent_page = self.stack.add_titled(self._build_parent_page(), "parent", "Parent")
         remote_page.set_icon_name("media-playback-start-symbolic")
         devices_page.set_icon_name("network-wireless-symbolic")
         channels_page.set_icon_name("view-grid-symbolic")
+        youtube_page.set_icon_name("video-display-symbolic")
         parent_page.set_icon_name("channel-secure-symbolic")
 
         switcher = Adw.ViewSwitcher()
@@ -254,6 +265,110 @@ class RemoteWindow(Adw.ApplicationWindow):
         scrolled.set_child(self.channel_list)
         pane.append(scrolled)
         return pane
+
+    def _build_youtube_page(self) -> Gtk.Widget:
+        scrolled = Gtk.ScrolledWindow()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.add_css_class("remote-shell")
+        title = Gtk.Label(label="YouTube", xalign=0)
+        title.add_css_class("title-2")
+        box.append(title)
+        self.youtube_status = Gtk.Label(xalign=0)
+        self.youtube_status.set_wrap(True)
+        box.append(self.youtube_status)
+        note = Gtk.Label(
+            label=(
+                "TV-code pairing uses YouTube's unofficial Lounge connection. "
+                "It is not a Google sign-in, and YouTube Kids profiles usually cannot be paired. "
+                "Google sign-in uses the official read-only YouTube Data API and needs your own desktop OAuth client."
+            ),
+            xalign=0,
+        )
+        note.set_wrap(True)
+        note.add_css_class("dim-label")
+        box.append(note)
+
+        pair_label = Gtk.Label(label="Pair the selected TV", xalign=0)
+        pair_label.add_css_class("title-4")
+        box.append(pair_label)
+        pair_help = Gtk.Label(
+            label="On the TV, open YouTube, then Settings, then Link with TV code. Enter that code here.",
+            xalign=0,
+        )
+        pair_help.set_wrap(True)
+        pair_help.add_css_class("dim-label")
+        box.append(pair_help)
+        self.youtube_code = Gtk.Entry()
+        self.youtube_code.set_placeholder_text("TV code from the YouTube app")
+        box.append(self.youtube_code)
+        pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pair = Gtk.Button(label="Pair TV")
+        pair.add_css_class("suggested-action")
+        pair.connect("clicked", lambda *_: self._pair_youtube())
+        disconnect = Gtk.Button(label="Disconnect")
+        disconnect.connect("clicked", lambda *_: self._disconnect_youtube())
+        pair_row.append(pair)
+        pair_row.append(disconnect)
+        box.append(pair_row)
+        self.youtube_now = Gtk.Label(xalign=0)
+        self.youtube_now.set_wrap(True)
+        box.append(self.youtube_now)
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for label, method in (
+            ("Play", "youtube_play"),
+            ("Pause", "youtube_pause"),
+            ("Previous", "youtube_previous"),
+            ("Next", "youtube_next"),
+        ):
+            button = Gtk.Button(label=label)
+            button.add_css_class("side-button")
+            button.connect("clicked", lambda *_, name=method: self._youtube_control(name))
+            controls.append(button)
+        box.append(controls)
+        self.youtube_autoplay = Gtk.Switch()
+        box.append(self._switch_row("Turn YouTube autoplay off", self.youtube_autoplay, self._toggle_youtube_autoplay))
+        self.youtube_approved_only = Gtk.Switch()
+        box.append(
+            self._switch_row(
+                "Child mode plays only approved YouTube videos",
+                self.youtube_approved_only,
+                self._toggle_youtube_approved_only,
+            )
+        )
+
+        google_label = Gtk.Label(label="Google account", xalign=0)
+        google_label.add_css_class("title-4")
+        box.append(google_label)
+        self.google_client_path = Gtk.Entry()
+        self.google_client_path.set_placeholder_text("Path to the Google desktop OAuth client JSON")
+        box.append(self.google_client_path)
+        google_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        save_client = Gtk.Button(label="Save client file")
+        save_client.connect("clicked", lambda *_: self._save_google_client())
+        sign_in = Gtk.Button(label="Sign in with Google")
+        sign_in.add_css_class("suggested-action")
+        sign_in.connect("clicked", lambda *_: self._start_google_sign_in())
+        sign_out = Gtk.Button(label="Sign out")
+        sign_out.connect("clicked", lambda *_: self._run(self.backend.sign_out_google, "Signing out…"))
+        google_row.append(save_client)
+        google_row.append(sign_in)
+        google_row.append(sign_out)
+        box.append(google_row)
+        browse = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for label, loader in (
+            ("Playlists", self.backend.youtube_playlists),
+            ("Subscriptions", self.backend.youtube_subscriptions),
+            ("Liked videos", self.backend.youtube_liked_videos),
+        ):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda *_, load=loader: self._browse_youtube(load))
+            browse.append(button)
+        box.append(browse)
+        self.youtube_list = Gtk.ListBox()
+        self.youtube_list.add_css_class("boxed-list")
+        box.append(self.youtube_list)
+        scrolled.set_child(box)
+        return scrolled
 
     def _build_parent_page(self) -> Gtk.Widget:
         scrolled = Gtk.ScrolledWindow()
@@ -699,6 +814,7 @@ class RemoteWindow(Adw.ApplicationWindow):
         self._render_channels()
         self._render_devices(snapshot)
         self._render_parent(snapshot)
+        self._render_youtube(snapshot)
         error = snapshot.last_error
         if error:
             self.banner.set_title(error)
@@ -863,6 +979,188 @@ class RemoteWindow(Adw.ApplicationWindow):
         self.edu_switch.set_active(parental.educational_only)
         self.youtube_switch.set_active(parental.youtube_home_on_finish)
         self._updating_parent = False
+
+    def _render_youtube(self, snapshot: RemoteSnapshot) -> None:
+        youtube = snapshot.youtube
+        selected = next((item for item in youtube.tvs if item.identity == snapshot.selected_identity), None)
+        bits = []
+        if youtube.lounge_available:
+            bits.append("TV pairing library is available")
+        else:
+            bits.append("TV pairing needs pyytlounge; the rest of the remote still works")
+        if youtube.google_signed_in:
+            bits.append("Google account signed in")
+        elif youtube.google_client_configured:
+            bits.append("Google client saved; sign-in is still needed")
+        else:
+            bits.append("Google client file is not saved yet")
+        if selected is not None:
+            if selected.connected:
+                bits.append(f"{selected.name or 'This TV'} is paired")
+            elif selected.paired:
+                bits.append(f"{selected.name or 'This TV'} is paired but not connected")
+            else:
+                bits.append(f"{selected.name or 'This TV'} is not paired")
+            if selected.last_error:
+                bits.append(selected.last_error)
+        self.youtube_status.set_text(". ".join(bits) + ".")
+        if selected is None:
+            self.youtube_now.set_text("Select a saved TV to pair YouTube.")
+        elif selected.title:
+            self.youtube_now.set_text(f"Now playing: {selected.title}")
+        elif selected.video_id:
+            self.youtube_now.set_text("YouTube reported a video, but the title is not available yet.")
+        elif selected.connected:
+            self.youtube_now.set_text("YouTube is connected. No video is reported right now.")
+        else:
+            self.youtube_now.set_text("Pair this TV to see the current YouTube video.")
+        self._updating_youtube = True
+        self.youtube_autoplay.set_active(snapshot.parental.youtube_disable_autoplay)
+        self.youtube_approved_only.set_active(snapshot.parental.youtube_approved_only)
+        self._updating_youtube = False
+        self._fill_youtube_list(self._youtube_videos, snapshot)
+
+    def _fill_youtube_list(self, items: tuple[YoutubeVideoInfo, ...], snapshot: RemoteSnapshot) -> None:
+        self._clear_list(self.youtube_list)
+        if not items:
+            empty = Gtk.ListBoxRow()
+            empty.set_child(Gtk.Label(label="Browse playlists, subscriptions, or liked videos after Google sign-in.", xalign=0))
+            self.youtube_list.append(empty)
+            return
+        approved = set(snapshot.parental.approved_video_ids)
+        for item in items:
+            row = Gtk.ListBoxRow()
+            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_hexpand(True)
+            text.append(Gtk.Label(label=item.title, xalign=0))
+            detail = item.channel_title or item.kind
+            subtitle = Gtk.Label(label=detail, xalign=0)
+            subtitle.add_css_class("dim-label")
+            text.append(subtitle)
+            line.append(text)
+            if item.kind == "playlist":
+                open_button = Gtk.Button(label="Open")
+                open_button.connect("clicked", lambda *_, playlist=item: self._open_playlist(playlist.video_id))
+                line.append(open_button)
+            elif item.kind == "video":
+                if item.video_id in approved:
+                    line.append(Gtk.Label(label="Approved"))
+                approve = Gtk.Button(label="Approve")
+                approve.connect("clicked", lambda *_, video=item: self._approve_video(video.video_id))
+                play = Gtk.Button(label="Play on TV")
+                play.connect("clicked", lambda *_, video=item: self._play_youtube_video(video.video_id))
+                line.append(approve)
+                line.append(play)
+            row.set_child(line)
+            self.youtube_list.append(row)
+
+    def _pair_youtube(self) -> None:
+        identity = self.snapshot.selected_identity
+        code = self.youtube_code.get_text()
+        if not identity:
+            self._show_error("Select a saved TV first.")
+            return
+        self._run(lambda: self.backend.pair_youtube_tv(identity, code), "Pairing YouTube…")
+
+    def _disconnect_youtube(self) -> None:
+        identity = self.snapshot.selected_identity
+        if not identity:
+            self._show_error("Select a saved TV first.")
+            return
+        self._run(lambda: self.backend.disconnect_youtube_tv(identity), "Disconnecting YouTube…")
+
+    def _youtube_control(self, method: str) -> None:
+        identity = self.snapshot.selected_identity or None
+        self._run(lambda: getattr(self.backend, method)(identity))
+
+    def _toggle_youtube_autoplay(self) -> None:
+        if self._updating_youtube:
+            return
+        wanted = self.youtube_autoplay.get_active()
+        if wanted == self.snapshot.parental.youtube_disable_autoplay:
+            return
+        try:
+            self._apply(self.backend.set_youtube_disable_autoplay(wanted))
+        except RokuError as exc:
+            self.youtube_autoplay.set_active(self.snapshot.parental.youtube_disable_autoplay)
+            self._show_error(str(exc))
+
+    def _toggle_youtube_approved_only(self) -> None:
+        if self._updating_youtube:
+            return
+        wanted = self.youtube_approved_only.get_active()
+        if wanted == self.snapshot.parental.youtube_approved_only:
+            return
+        try:
+            self._apply(self.backend.set_youtube_approved_only(wanted))
+        except RokuError as exc:
+            self.youtube_approved_only.set_active(self.snapshot.parental.youtube_approved_only)
+            self._show_error(str(exc))
+
+    def _save_google_client(self) -> None:
+        path = self.google_client_path.get_text().strip()
+        if not path:
+            self._show_error("Enter the path to the Google desktop OAuth client JSON.")
+            return
+        self._run(lambda: self.backend.install_google_client(path), "Saving Google client…")
+
+    def _start_google_sign_in(self) -> None:
+        def work():
+            url = self.backend.start_google_sign_in()
+            return url, self.backend.snapshot()
+
+        def done(result) -> None:
+            url, snapshot = result
+            self._apply(snapshot)
+            try:
+                Gio.AppInfo.launch_default_for_uri(url, None)
+            except Exception:
+                self._show_error("Open the Google sign-in page in a browser, then return here.")
+            self._toast("Finish Google sign-in in the browser")
+
+        self._run(work, "Starting Google sign-in…", done=done)
+
+    def _poll_google_sign_in(self) -> bool:
+        if not self.snapshot.youtube.sign_in_url:
+            return True
+
+        def work():
+            return self.backend.finish_google_sign_in()
+
+        def done(snapshot: RemoteSnapshot) -> None:
+            signed_in = snapshot.youtube.google_signed_in
+            self._apply(snapshot, quiet=True)
+            if signed_in:
+                self._toast("Google sign-in complete")
+
+        def failed(_exc: BaseException) -> None:
+            return
+
+        run_in_thread(work, done, failed)
+        return True
+
+    def _browse_youtube(self, loader) -> None:
+        def work():
+            items = loader()
+            return items, self.backend.snapshot()
+
+        def done(result) -> None:
+            items, snapshot = result
+            self._youtube_videos = items
+            self._apply(snapshot)
+
+        self._run(work, "Loading YouTube…", done=done)
+
+    def _open_playlist(self, playlist_id: str) -> None:
+        self._browse_youtube(lambda: self.backend.youtube_playlist_videos(playlist_id))
+
+    def _approve_video(self, video_id: str) -> None:
+        self._run(lambda: self.backend.approve_youtube_video(video_id), "Saving approval…")
+
+    def _play_youtube_video(self, video_id: str) -> None:
+        identity = self.snapshot.selected_identity or None
+        self._run(lambda: self.backend.play_youtube_video(video_id, identity), "Starting video…")
         if parental.parent_unlocked:
             self._fill_channel_list(
                 self.parent_channel_list,
