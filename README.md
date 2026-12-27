@@ -21,6 +21,7 @@ The frontend talks to the backend through the interface in [docs/BACKEND_API.md]
 - Return a TV to Home when a YouTube video finishes, so the next video does not autoplay. This is on by default and applies to every saved TV
 - Pair each saved TV with the YouTube TV code, show the current video when a title can be looked up, control playback, start a chosen video, and turn autoplay off
 - Sign in with Google using the official read-only YouTube Data API so a parent can browse playlists, subscriptions, and liked videos, approve videos for children, and start an approved video on a paired TV
+- In child mode, YouTube plays only videos a parent has explicitly approved. Educational classification is not enough. Unapproved, unidentified, unpaired, or disconnected YouTube playback returns the TV to Home
 - A small local content agent that, in child mode, stops programs that are not confirmed educational
 - Layout sized for a small touchscreen as well as a desktop
 - Navigation, playback, volume, mute, power where supported, channel launch, and text input
@@ -39,7 +40,9 @@ ECP usually does **not** report the movie or episode title inside Netflix, YouTu
 
 In child mode, unknown content is treated conservatively: playback is stopped unless a parent explicitly allows unknown titles for that channel.
 
-If a TV is paired with YouTube, the remote can learn the current video ID. With only TV-code pairing, it looks up a public title through YouTube oEmbed when that title is available. With Google sign-in, it uses the official Data API for the title, description, channel, and Made for Kids flag. If the title is still unknown, child mode still stops playback.
+If a TV is paired with YouTube, the remote can learn the current video ID. With only TV-code pairing, it looks up a public title through YouTube oEmbed when that title is available. With Google sign-in, it uses the official Data API for the title, description, channel, and Made for Kids flag.
+
+In child mode, YouTube is limited to parent-approved video IDs. A known educational title, an unknown-title allowance, or a missing title does not let an unapproved video keep playing. If the TV is not paired or the YouTube connection is lost, child mode returns that TV to Home. Opening the YouTube menu does not send Home by itself. After a child starts an approved video, or playback begins before the video ID arrives, the remote waits up to 8 seconds for that ID. Lounge may still report the previous video ID during that start, including an unapproved one. Pressing Play again does not extend the deadline. Pausing or losing the video ID does not restart the load timer. A known unapproved video is stopped promptly. An ad is recognized from the Lounge ad events, which name both the ad and the content video. If an ad ID arrives before that ad event, child mode may stop playback and then reopen YouTube once the ad event shows the approved content video. An ad that never identifies its content video is stopped after 8 seconds.
 
 ## Parental controls and the content agent
 
@@ -49,7 +52,8 @@ If a TV is paired with YouTube, the remote can learn the current video ID. With 
 4. Leave **Educational only** on if the agent should stop non-educational programs.
 5. Turn on **Child mode**.
 6. Leave **Return Home when a YouTube video ends** on, or unlock with the PIN to change it.
-7. In child mode, connecting or disconnecting YouTube, approving videos, browsing the Google account, starting a chosen video, and changing autoplay require the parent PIN.
+7. In child mode, connecting or disconnecting YouTube, approving or removing videos, browsing the Google account, and changing autoplay or the approved-only restriction require the parent PIN.
+8. Open **YouTube** to approve the current video, remove an approval, or let a child start a video from the approved list. Removing the video that is playing stops it.
 
 The default agent is a tiny local bag-of-words model in `src/roku_remote/backend/educational_model.json`. It needs no extra packages and can run on a small Linux computer. Replace it by passing another classifier into `RemoteBackend`, or by setting `ROKU_REMOTE_CLASSIFIER=package.module:ClassName`.
 
@@ -66,6 +70,8 @@ The agent can only judge metadata the backend actually has. If the title is unkn
 - **Control by mobile apps** must be Enabled on the Roku for keypress, launch, and several queries.
 - YouTube finish detection uses `query/active-app` and `query/media-player` when a TV is not paired, or when the YouTube pairing disconnects. Roku does not report the video title, does not label ads, and YouTube often omits duration. The app treats `finished`, `stop`, and a `close` that follows real playback as the end of a video. Pause, buffering, and seeking are left alone. A seek back to the start after the position has already stalled at the end can look like the next video. If YouTube jumps straight into the next video without an end state or a stalled position, Home may be late or missed. An idle YouTube screen that reports `close` is ignored until a video has actually played. The check runs about every 0.4 seconds while a saved TV is in YouTube, so a short autoplay countdown can still start before Home arrives.
 - YouTube TV-code pairing uses the unofficial Lounge protocol through the community `pyytlounge` library. Google can change that protocol. Pairing is not a Google account sign-in. YouTube Kids profiles usually cannot be paired. Lounge reports a video ID, not a title.
+- Child-mode YouTube approval is checked about every 0.4 seconds while a saved TV is in YouTube. A video started from the TV, another remote, next/previous, a playlist, or autoplay can appear briefly before Home arrives. The check cannot lock the TV hardware.
+- 1.5.0 turns the child-mode approved-only YouTube restriction on, including for settings saved by 1.4.0. A parent can turn that restriction off with the PIN. Existing approved video IDs are kept.
 - The YouTube Data API cannot see what is playing on the TV. Watch history and Watch Later are not available through that API.
 
 ## Requirements
@@ -123,6 +129,7 @@ Connect to a known address:
 3. See what each saved TV is playing, switch with **Control**, or check several TVs and send Home, Play, Mute, or Power together.
 4. Use **Remote** for playback and **Channels** to launch an allowed channel.
 5. Open **Parent** to set the PIN and child-mode rules. Child mode is enforced on every saved TV. The YouTube Home setting is on unless a parent turns it off.
+6. In child mode, open **YouTube** and start a video from **Approved videos**. A parent unlocks with the PIN to approve the current video or remove an approval.
 
 Saved devices are stored in `~/.config/roku-remote/devices.json`. Parental settings are stored in `~/.config/roku-remote/parental.json`. The PIN is stored as a salted hash. YouTube pairing and Google tokens are stored in `~/.config/roku-remote/youtube/` with owner-only permissions. They are not stored in this repository.
 
