@@ -21,12 +21,14 @@ from roku_remote.backend.models import (
     FoundDeviceSummary,
     NowPlaying,
     RemoteSnapshot,
+    YoutubeVideoInfo,
 )
 from roku_remote.backend.now_playing import collect_now_playing
 from roku_remote.backend.parental import ParentalController, ParentalStore
 from roku_remote.backend.playback_guard import PlayerSample, YoutubeFinishWatch, is_youtube
 from roku_remote.backend.session import DeviceSession
 from roku_remote.backend.store import DeviceStore, SavedDevice
+from roku_remote.backend.youtube_service import YoutubeContentSource, YoutubeService
 
 
 class RemoteBackend:
@@ -45,6 +47,7 @@ class RemoteBackend:
         scan_targets: list[tuple[str, int]] | None = None,
         enable_ssdp: bool = True,
         enable_subnet_scan: bool = True,
+        youtube: YoutubeService | None = None,
     ) -> None:
         self.session = DeviceSession(
             store=device_store,
@@ -56,6 +59,13 @@ class RemoteBackend:
         self.parental = ParentalController(parental_store)
         self.classifier = classifier or load_classifier()
         self.content_sources = ContentSourceRegistry()
+        config_root = None
+        if device_store is not None:
+            config_root = device_store.path.parent
+        elif parental_store is not None:
+            config_root = parental_store.path.parent
+        self.youtube = youtube or YoutubeService(config_root)
+        self.content_sources.register(YoutubeContentSource(self.youtube, self._identity_for_client))
         self._channels: list[tuple[str, str]] = []
         self._now_playing = NowPlaying()
         self._classification = None
@@ -153,6 +163,7 @@ class RemoteBackend:
             scan_message=self.session.last_scan_message,
             notice=self._notice,
             youtube_watch_active=self._youtube_watch_active,
+            youtube=self.youtube.status([(device.identity, device.name) for device in self.session.store.devices]),
         )
 
     def scan(self) -> RemoteSnapshot:
@@ -199,6 +210,7 @@ class RemoteBackend:
 
     def forget_device(self, identity: str) -> RemoteSnapshot:
         self.session.forget(identity)
+        self.youtube.forget(identity)
         self._overviews.pop(identity, None)
         self._refresh_scan_message()
         remaining = self.session.store.last_device()
@@ -211,6 +223,15 @@ class RemoteBackend:
 
     def refresh(self) -> RemoteSnapshot:
         self._notice = ""
+        self.youtube.restore_saved([device.identity for device in self.session.store.devices])
+        if self.parental.settings.youtube_disable_autoplay:
+            for device in self.session.store.devices:
+                playback = self.youtube.playback(device.identity)
+                if playback.connected and playback.autoplay_enabled is not False:
+                    try:
+                        self.youtube.set_autoplay(device.identity, False)
+                    except RokuError:
+                        pass
         if not self.session.ensure():
             self._refresh_other_overviews()
             return self.snapshot()
@@ -285,6 +306,13 @@ class RemoteBackend:
         client = self._require_client()
         if self.parental.settings.child_mode and key in {"Home"}:
             client.keypress(key)
+            return self.refresh()
+        if key == "Play" and self.session.info is not None and self.youtube.lounge_connected(self.session.info.identity):
+            playback = self.youtube.playback(self.session.info.identity)
+            if playback.state == "playing":
+                self.youtube.pause(self.session.info.identity)
+            else:
+                self.youtube.play(self.session.info.identity)
             return self.refresh()
         client.keypress(key)
         return self.refresh()
@@ -432,6 +460,114 @@ class RemoteBackend:
             self._watches.clear()
             self._youtube_watch_active = False
         return self.snapshot()
+
+    def pair_youtube_tv(self, identity: str, code: str) -> RemoteSnapshot:
+        self.parental.require_youtube_admin()
+        if self.session.store.find(identity) is None:
+            raise RokuError("That Roku is not in the saved device list.")
+        self.youtube.pair(
+            identity,
+            code,
+            disable_autoplay=self.parental.settings.youtube_disable_autoplay,
+        )
+        return self.refresh()
+
+    def disconnect_youtube_tv(self, identity: str) -> RemoteSnapshot:
+        self.parental.require_youtube_admin()
+        self.youtube.disconnect(identity)
+        return self.snapshot()
+
+    def youtube_play(self, identity: str | None = None) -> RemoteSnapshot:
+        self.youtube.play(self._youtube_identity(identity))
+        return self.refresh()
+
+    def youtube_pause(self, identity: str | None = None) -> RemoteSnapshot:
+        self.youtube.pause(self._youtube_identity(identity))
+        return self.refresh()
+
+    def youtube_next(self, identity: str | None = None) -> RemoteSnapshot:
+        self.youtube.next_video(self._youtube_identity(identity))
+        return self.refresh()
+
+    def youtube_previous(self, identity: str | None = None) -> RemoteSnapshot:
+        self.youtube.previous_video(self._youtube_identity(identity))
+        return self.refresh()
+
+    def play_youtube_video(self, video_id: str, identity: str | None = None) -> RemoteSnapshot:
+        if self.parental.settings.child_mode:
+            self.parental.require_parent()
+        target = self._youtube_identity(identity)
+        video = self.youtube.lookup(video_id.strip())
+        playing = NowPlaying(
+            channel_id="837",
+            channel_name="YouTube",
+            title=None if video is None else video.title,
+            title_known=video is not None,
+            title_source="" if video is None else video.source,
+            description="" if video is None else video.description,
+            extra={"video_id": video_id.strip()},
+        )
+        classification = self.classifier.classify(playing)
+        reason = self.parental.block_reason(playing, classification)
+        if reason:
+            raise RokuError(reason)
+        self.youtube.play_video(target, video_id)
+        return self.refresh()
+
+    def set_youtube_disable_autoplay(self, enabled: bool) -> RemoteSnapshot:
+        self.parental.set_youtube_disable_autoplay(enabled)
+        self.youtube.apply_autoplay(
+            [device.identity for device in self.session.store.devices],
+            not enabled,
+        )
+        return self.snapshot()
+
+    def set_youtube_approved_only(self, enabled: bool) -> RemoteSnapshot:
+        self.parental.set_youtube_approved_only(enabled)
+        return self.refresh()
+
+    def approve_youtube_video(self, video_id: str) -> RemoteSnapshot:
+        self.parental.approve_video(video_id)
+        return self.refresh()
+
+    def unapprove_youtube_video(self, video_id: str) -> RemoteSnapshot:
+        self.parental.unapprove_video(video_id)
+        return self.refresh()
+
+    def install_google_client(self, path: str) -> RemoteSnapshot:
+        self.parental.require_youtube_admin()
+        self.youtube.install_client_file(path)
+        return self.snapshot()
+
+    def start_google_sign_in(self) -> str:
+        self.parental.require_youtube_admin()
+        return self.youtube.start_google_sign_in()
+
+    def finish_google_sign_in(self) -> RemoteSnapshot:
+        self.parental.require_youtube_admin()
+        self.youtube.finish_google_sign_in()
+        return self.snapshot()
+
+    def sign_out_google(self) -> RemoteSnapshot:
+        self.parental.require_youtube_admin()
+        self.youtube.sign_out_google()
+        return self.snapshot()
+
+    def youtube_playlists(self) -> tuple[YoutubeVideoInfo, ...]:
+        self._require_youtube_browse()
+        return self.youtube.playlists()
+
+    def youtube_subscriptions(self) -> tuple[YoutubeVideoInfo, ...]:
+        self._require_youtube_browse()
+        return self.youtube.subscriptions()
+
+    def youtube_liked_videos(self) -> tuple[YoutubeVideoInfo, ...]:
+        self._require_youtube_browse()
+        return self.youtube.liked_videos()
+
+    def youtube_playlist_videos(self, playlist_id: str) -> tuple[YoutubeVideoInfo, ...]:
+        self._require_youtube_browse()
+        return self.youtube.playlist_videos(playlist_id)
 
     def _require_client(self):
         if not self.session.ensure() or self.session.client is None:
@@ -618,6 +754,7 @@ class RemoteBackend:
         """Return True if this TV is in YouTube. Send Home when a video finished."""
         if not self.parental.settings.youtube_home_on_finish:
             self._watches.pop(identity, None)
+            self.youtube.reset_finish(identity)
             return False
         try:
             active = client.query_active_app()
@@ -634,18 +771,38 @@ class RemoteBackend:
             duration_ms=player.duration_ms,
             is_live=player.is_live,
         )
+        if not is_youtube(sample):
+            self._watches.pop(identity, None)
+            self.youtube.reset_finish(identity)
+            return False
+        if self.youtube.lounge_connected(identity):
+            reason = self.youtube.observe_finish(identity)
+            if reason:
+                self._send_youtube_home(identity, client, reason)
+            return True
         watch = self._watches.setdefault(identity, YoutubeFinishWatch())
         reason = watch.observe(sample)
         if reason:
-            try:
-                client.keypress("Home")
+            self._send_youtube_home(identity, client, reason, watch)
+        return True
+
+    def _send_youtube_home(
+        self,
+        identity: str,
+        client: RokuClient,
+        reason: str,
+        watch: YoutubeFinishWatch | None = None,
+    ) -> None:
+        try:
+            client.keypress("Home")
+            if watch is not None:
                 watch.reset()
-                name = self.session.store.find(identity)
-                label = name.name if name is not None and name.name else identity
-                self._notice = f"{reason} Returned {label} to Home."
-            except RokuError as exc:
-                self._last_error = str(exc)
-        return is_youtube(sample)
+            self.youtube.reset_finish(identity)
+            name = self.session.store.find(identity)
+            label = name.name if name is not None and name.name else identity
+            self._notice = f"{reason} Returned {label} to Home."
+        except RokuError as exc:
+            self._last_error = str(exc)
 
     def _enforce_on_client(self, identity: str, client: RokuClient, reason: str) -> None:
         now = time.monotonic()
@@ -659,10 +816,34 @@ class RemoteBackend:
             return
 
 
+    def _identity_for_client(self, client: RokuClient) -> str:
+        device = self.session.store.find_address(client.host, client.port)
+        if device is not None:
+            return device.identity
+        if self.session.info is not None and self.session.client is client:
+            return self.session.info.identity
+        return ""
+
+    def _youtube_identity(self, identity: str | None) -> str:
+        if identity:
+            if self.session.store.find(identity) is None:
+                raise RokuError("That Roku is not in the saved device list.")
+            return identity
+        if self.session.info is not None:
+            return self.session.info.identity
+        if self.session.store.last_identity:
+            return self.session.store.last_identity
+        raise RokuError("Connect to a Roku first.")
+
+    def _require_youtube_browse(self) -> None:
+        self.parental.require_youtube_admin()
+
+
 def default_backend(config_root: Path | None = None) -> RemoteBackend:
     if config_root is None:
         return RemoteBackend()
     return RemoteBackend(
         device_store=DeviceStore(config_root / "devices.json"),
         parental_store=ParentalStore(config_root / "parental.json"),
+        youtube=YoutubeService(config_root),
     )

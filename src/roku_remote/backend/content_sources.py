@@ -11,7 +11,7 @@ does not know the title. It must not invent a title.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from roku_remote.backend.ecp import ActiveApp, MediaPlayer, RokuClient, TvActiveChannel
@@ -24,6 +24,11 @@ class ContentHint:
     description: str = ""
     rating: str = ""
     source: str = ""
+    video_id: str = ""
+    extra: dict[str, str] = field(default_factory=dict)
+    playback_state: str = ""
+    position_ms: int | None = None
+    duration_ms: int | None = None
 
 
 class ContentInfoSource(Protocol):
@@ -63,24 +68,30 @@ class ContentSourceRegistry:
         playing = current
         for source in self._sources:
             hint = source.lookup(client, active, player, tv_channel, playing)
-            if hint is None or not hint.title:
+            if hint is None:
                 continue
+            extra = dict(playing.extra)
+            extra.update(hint.extra)
+            if hint.video_id:
+                extra["video_id"] = hint.video_id
+            title = hint.title or playing.title
+            title_known = bool(title) if hint.title else playing.title_known
             playing = NowPlaying(
                 channel_id=playing.channel_id,
                 channel_name=playing.channel_name,
-                title=hint.title,
-                title_known=True,
-                title_source=hint.source or source.source_id,
+                title=title if title_known else playing.title,
+                title_known=title_known,
+                title_source=(hint.source or source.source_id) if hint.title else playing.title_source,
                 description=hint.description or playing.description,
                 rating=hint.rating or playing.rating,
-                playback_state=playing.playback_state,
-                position_ms=playing.position_ms,
-                duration_ms=playing.duration_ms,
+                playback_state=hint.playback_state or playing.playback_state,
+                position_ms=playing.position_ms if hint.position_ms is None else hint.position_ms,
+                duration_ms=playing.duration_ms if hint.duration_ms is None else hint.duration_ms,
                 is_live=playing.is_live,
                 plugin_name=playing.plugin_name,
                 video_resolution=playing.video_resolution,
                 screensaver=playing.screensaver,
-                unknown_reason="",
-                extra=playing.extra,
+                unknown_reason="" if title_known else playing.unknown_reason,
+                extra=extra,
             )
         return playing

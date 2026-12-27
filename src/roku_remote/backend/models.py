@@ -129,6 +129,41 @@ class ParentalStatus:
     allow_unknown_app_ids: tuple[str, ...] = ()
     last_block_reason: str = ""
     youtube_home_on_finish: bool = True
+    youtube_disable_autoplay: bool = True
+    youtube_approved_only: bool = False
+    approved_video_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class YoutubeTvStatus:
+    identity: str
+    name: str = ""
+    paired: bool = False
+    connected: bool = False
+    video_id: str = ""
+    title: str = ""
+    state: str = ""
+    autoplay_enabled: bool | None = None
+    screen_name: str = ""
+    last_error: str = ""
+
+
+@dataclass(frozen=True)
+class YoutubeVideoInfo:
+    video_id: str
+    title: str
+    channel_title: str = ""
+    description: str = ""
+    kind: str = "video"
+
+
+@dataclass(frozen=True)
+class YoutubeStatus:
+    lounge_available: bool = False
+    google_client_configured: bool = False
+    google_signed_in: bool = False
+    sign_in_url: str = ""
+    tvs: tuple[YoutubeTvStatus, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -174,3 +209,4 @@ class RemoteSnapshot:
     scan_message: str = ""
     notice: str = ""
     youtube_watch_active: bool = False
+    youtube: YoutubeStatus = field(default_factory=YoutubeStatus)

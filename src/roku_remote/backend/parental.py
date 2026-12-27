@@ -26,6 +26,9 @@ class ParentalSettings:
     allowed_app_ids: list[str] = field(default_factory=list)
     allow_unknown_app_ids: list[str] = field(default_factory=list)
     youtube_home_on_finish: bool = True
+    youtube_disable_autoplay: bool = True
+    youtube_approved_only: bool = False
+    approved_video_ids: list[str] = field(default_factory=list)
 
     @property
     def pin_set(self) -> bool:
@@ -54,6 +57,9 @@ class ParentalStore:
             allowed_app_ids=[str(item) for item in payload.get("allowed_app_ids") or []],
             allow_unknown_app_ids=[str(item) for item in payload.get("allow_unknown_app_ids") or []],
             youtube_home_on_finish=bool(payload.get("youtube_home_on_finish", True)),
+            youtube_disable_autoplay=bool(payload.get("youtube_disable_autoplay", True)),
+            youtube_approved_only=bool(payload.get("youtube_approved_only", False)),
+            approved_video_ids=[str(item) for item in payload.get("approved_video_ids") or [] if str(item).strip()],
         )
 
     def save(self) -> None:
@@ -66,6 +72,9 @@ class ParentalStore:
             "allowed_app_ids": list(self.settings.allowed_app_ids),
             "allow_unknown_app_ids": list(self.settings.allow_unknown_app_ids),
             "youtube_home_on_finish": self.settings.youtube_home_on_finish,
+            "youtube_disable_autoplay": self.settings.youtube_disable_autoplay,
+            "youtube_approved_only": self.settings.youtube_approved_only,
+            "approved_video_ids": list(self.settings.approved_video_ids),
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -97,6 +106,9 @@ class ParentalController:
             allow_unknown_app_ids=tuple(settings.allow_unknown_app_ids),
             last_block_reason=self.last_block_reason,
             youtube_home_on_finish=settings.youtube_home_on_finish,
+            youtube_disable_autoplay=settings.youtube_disable_autoplay,
+            youtube_approved_only=settings.youtube_approved_only,
+            approved_video_ids=tuple(settings.approved_video_ids),
         )
 
     def set_pin(self, new_pin: str, current_pin: str | None = None) -> None:
@@ -157,6 +169,40 @@ class ParentalController:
         self.settings.youtube_home_on_finish = enabled
         self.store.save()
 
+    def require_youtube_admin(self) -> None:
+        """Connecting YouTube, approving videos, and autoplay need the parent when a PIN exists."""
+        if self.settings.child_mode or self.settings.pin_set:
+            self.require_parent()
+
+    def set_youtube_disable_autoplay(self, enabled: bool) -> None:
+        self.require_youtube_admin()
+        self.settings.youtube_disable_autoplay = enabled
+        self.store.save()
+
+    def set_youtube_approved_only(self, enabled: bool) -> None:
+        self.require_parent()
+        self.settings.youtube_approved_only = enabled
+        self.store.save()
+
+    def approve_video(self, video_id: str) -> None:
+        self.require_parent()
+        cleaned = video_id.strip()
+        if not cleaned:
+            raise RokuError("Choose a YouTube video to approve.")
+        if cleaned not in self.settings.approved_video_ids:
+            self.settings.approved_video_ids.append(cleaned)
+            self.settings.approved_video_ids.sort()
+            self.store.save()
+
+    def unapprove_video(self, video_id: str) -> None:
+        self.require_parent()
+        cleaned = video_id.strip()
+        self.settings.approved_video_ids = [item for item in self.settings.approved_video_ids if item != cleaned]
+        self.store.save()
+
+    def video_approved(self, video_id: str) -> bool:
+        return bool(video_id) and video_id in self.settings.approved_video_ids
+
     def channel_allowed(self, app_id: str) -> bool:
         if not self.settings.child_mode:
             return True
@@ -183,6 +229,12 @@ class ParentalController:
             return ""
         if app_id not in self.settings.allowed_app_ids:
             return f"{playing.channel_name} is not on the parent-approved channel list."
+        video_id = str(playing.extra.get("video_id") or "")
+        youtube = app_id == "837" or "youtube" in (playing.channel_name or "").strip().lower()
+        if youtube and self.video_approved(video_id):
+            return ""
+        if youtube and self.settings.youtube_approved_only:
+            return "Child mode allows only parent-approved YouTube videos."
         if not self.settings.educational_only:
             return ""
         if not playing.title_known:
