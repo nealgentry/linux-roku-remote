@@ -130,7 +130,7 @@ class ParentalStatus:
     last_block_reason: str = ""
     youtube_home_on_finish: bool = True
     youtube_disable_autoplay: bool = True
-    youtube_approved_only: bool = False
+    youtube_approved_only: bool = True
     approved_video_ids: tuple[str, ...] = ()
 
 

@@ -29,6 +29,9 @@ class LoungePlayback:
     autoplay_enabled: bool | None = None
     connected: bool = False
     screen_name: str = ""
+    content_video_id: str = ""
+    ad_video_id: str = ""
+    ad_active: bool = False
 
 
 class LoungeClient(Protocol):
@@ -76,17 +79,24 @@ class LoungeFinishWatch:
         self.last_state = ""
         self.last_position_s: float | None = None
         self.last_duration_s: float | None = None
+        self.pending_video_id = ""
+        self.pending_since = 0.0
 
     def observe(self, playback: LoungePlayback) -> str:
         if not playback.connected:
             self.reset()
             return ""
         state = (playback.state or "").strip().lower()
-        if state in AD_STATES:
-            self.last_state = state
+        ad_active = playback.ad_active or state in AD_STATES or (
+            bool(playback.ad_video_id) and playback.video_id == playback.ad_video_id
+        )
+        if ad_active:
+            self.last_state = state or "advertisement"
+            self.pending_video_id = ""
+            self.pending_since = 0.0
             return ""
 
-        video_id = playback.video_id or ""
+        video_id = playback.content_video_id or playback.video_id or ""
         if (
             self.saw_playing
             and self.video_id
@@ -316,13 +326,22 @@ class _PlaybackListener(_event_listener_base()):
 
     async def now_playing_changed(self, event) -> None:
         state = getattr(event.state, "name", str(event.state)).lower()
-        self.owner.update_playback(
-            video_id=event.video_id or "",
-            state=state,
-            position_s=event.current_time,
-            duration_s=event.duration,
-            connected=True,
-        )
+        video_id = event.video_id or ""
+        changes = {
+            "video_id": video_id,
+            "state": state,
+            "position_s": event.current_time,
+            "duration_s": event.duration,
+            "connected": True,
+        }
+        current = self.owner.playback()
+        if video_id and current.ad_video_id and video_id == current.ad_video_id:
+            changes["ad_active"] = True
+            changes["state"] = "advertisement"
+        elif state not in AD_STATES and video_id:
+            changes["content_video_id"] = video_id
+            changes["ad_active"] = False
+        self.owner.update_playback(**changes)
 
     async def playback_state_changed(self, event) -> None:
         state = getattr(event.state, "name", str(event.state)).lower()
@@ -339,11 +358,31 @@ class _PlaybackListener(_event_listener_base()):
     async def disconnected(self, _event) -> None:
         self.owner.update_playback(connected=False)
 
-    async def ad_state_changed(self, _event) -> None:
-        self.owner.update_playback(state="advertisement")
+    async def ad_state_changed(self, event) -> None:
+        state = getattr(getattr(event, "ad_state", None), "name", "").lower()
+        active = state not in {"", "stopped", "ended"}
+        current = self.owner.playback()
+        changes = {"ad_active": active}
+        if active:
+            changes["state"] = "advertisement"
+        elif current.state == "advertisement":
+            changes["state"] = "playing" if current.content_video_id else current.state
+        self.owner.update_playback(**changes)
 
-    async def ad_playing_changed(self, _event) -> None:
-        self.owner.update_playback(state="advertisement")
+    async def ad_playing_changed(self, event) -> None:
+        content_id = getattr(event, "content_video_id", "") or ""
+        ad_id = getattr(event, "ad_video_id", "") or ""
+        changes = {
+            "state": "advertisement",
+            "ad_active": True,
+            "ad_video_id": ad_id,
+            "connected": True,
+        }
+        if content_id:
+            changes["content_video_id"] = content_id
+        if ad_id:
+            changes["video_id"] = ad_id
+        self.owner.update_playback(**changes)
 
 
 def _copy_playback(item: LoungePlayback) -> LoungePlayback:
@@ -355,6 +394,9 @@ def _copy_playback(item: LoungePlayback) -> LoungePlayback:
         autoplay_enabled=item.autoplay_enabled,
         connected=item.connected,
         screen_name=item.screen_name,
+        content_video_id=item.content_video_id,
+        ad_video_id=item.ad_video_id,
+        ad_active=item.ad_active,
     )
 
 
@@ -381,6 +423,9 @@ class FakeLoungeClient:
     kids: bool = False
     position_s: float = 12.0
     duration_s: float = 120.0
+    content_video_id: str = ""
+    ad_video_id: str = ""
+    ad_active: bool = False
 
     def pair(self, code: str) -> dict:
         digits = "".join(ch for ch in code if ch.isdigit())
@@ -416,7 +461,15 @@ class FakeLoungeClient:
             autoplay_enabled=self.autoplay_enabled,
             connected=self.connected,
             screen_name=self.screen_name,
+            content_video_id=self._content_id(),
+            ad_video_id=self.ad_video_id,
+            ad_active=self.ad_active or self.state == "advertisement",
         )
+
+    def _content_id(self) -> str:
+        if self.ad_active or self.state == "advertisement":
+            return self.content_video_id
+        return self.video_id or self.content_video_id
 
     def play(self) -> None:
         self.state = "playing"
@@ -434,7 +487,9 @@ class FakeLoungeClient:
 
     def play_video(self, video_id: str) -> None:
         self.video_id = video_id
+        self.content_video_id = video_id
         self.state = "playing"
+        self.ad_active = False
         self.commands.append(f"play_video:{video_id}")
 
     def set_autoplay(self, enabled: bool) -> None:

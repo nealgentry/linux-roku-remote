@@ -249,7 +249,12 @@ class RemoteBackend:
         audio = client.query_audio_device()
         self._volume = None if audio is None else audio.volume
         self._muted = None if audio is None else audio.muted
-        blocked = self.parental.evaluate(self._now_playing, self._classification)
+        identity = self.session.info.identity if self.session.info is not None else ""
+        if identity and self.session.client is not None:
+            self._resume_approved_ad(identity, self.session.client)
+            self._now_playing = collect_now_playing(self.session.client, self.content_sources)
+            self._classification = self.classifier.classify(self._now_playing)
+        blocked = self._evaluate_playback(identity, self._now_playing, self._classification)
         if blocked:
             self._last_error = blocked
         self._enforce_child_mode()
@@ -282,22 +287,27 @@ class RemoteBackend:
         return self.refresh()
 
     def watch_playback(self) -> RemoteSnapshot:
-        """Check every saved TV for a finished YouTube video and return Home quickly."""
+        """Check every saved TV for blocked or finished YouTube playback."""
         self._notice = ""
         watching = False
+        self.youtube.restore_saved([device.identity for device in self.session.store.devices])
         if not self.parental.settings.youtube_home_on_finish:
             self._watches.clear()
-            self._youtube_watch_active = False
-            return self.snapshot()
         for device in list(self.session.store.devices):
             try:
                 client, current = self._client_for_identity(device.identity)
-                if self._guard_youtube(current.identity, client):
+                if self._resume_approved_ad(current.identity, client):
+                    watching = True
+                elif self._enforce_youtube_approval(current.identity, client):
+                    watching = True
+                if self.parental.settings.youtube_home_on_finish and self._guard_youtube(current.identity, client):
+                    watching = True
+                elif self._youtube_active(client):
                     watching = True
             except RokuError:
                 continue
         self._youtube_watch_active = watching
-        if self._notice and self.session.client is not None:
+        if self.session.client is not None:
             self._now_playing = collect_now_playing(self.session.client, self.content_sources)
             self._classification = self.classifier.classify(self._now_playing)
         return self.snapshot()
@@ -494,10 +504,15 @@ class RemoteBackend:
         return self.refresh()
 
     def play_youtube_video(self, video_id: str, identity: str | None = None) -> RemoteSnapshot:
-        if self.parental.settings.child_mode:
-            self.parental.require_parent()
         target = self._youtube_identity(identity)
-        video = self.youtube.lookup(video_id.strip())
+        cleaned = video_id.strip()
+        video = self.youtube.lookup(cleaned)
+        if self.youtube.lounge_connected(target):
+            lounge_state = "connected"
+        elif self.youtube.is_paired(target):
+            lounge_state = "disconnected"
+        else:
+            lounge_state = "unpaired"
         playing = NowPlaying(
             channel_id="837",
             channel_name="YouTube",
@@ -505,12 +520,19 @@ class RemoteBackend:
             title_known=video is not None,
             title_source="" if video is None else video.source,
             description="" if video is None else video.description,
-            extra={"video_id": video_id.strip()},
+            extra={"video_id": cleaned, "youtube_lounge": lounge_state},
         )
         classification = self.classifier.classify(playing)
         reason = self.parental.block_reason(playing, classification)
         if reason:
             raise RokuError(reason)
+        client, _device = self._client_for_identity(target)
+        try:
+            active = client.query_active_app()
+            if active.app_id != "837":
+                client.launch("837")
+        except RokuError:
+            pass
         self.youtube.play_video(target, video_id)
         return self.refresh()
 
@@ -530,9 +552,20 @@ class RemoteBackend:
         self.parental.approve_video(video_id)
         return self.refresh()
 
+    def approve_current_youtube_video(self, identity: str | None = None) -> RemoteSnapshot:
+        target = self._youtube_identity(identity)
+        video_id = self.youtube.playback(target).video_id
+        if not video_id:
+            raise RokuError("No YouTube video is identified on this TV yet.")
+        self.parental.approve_video(video_id)
+        return self.refresh()
+
     def unapprove_youtube_video(self, video_id: str) -> RemoteSnapshot:
         self.parental.unapprove_video(video_id)
         return self.refresh()
+
+    def approved_youtube_videos(self) -> tuple[YoutubeVideoInfo, ...]:
+        return self.youtube.approved_videos(list(self.parental.settings.approved_video_ids))
 
     def install_google_client(self, path: str) -> RemoteSnapshot:
         self.parental.require_youtube_admin()
@@ -645,12 +678,15 @@ class RemoteBackend:
         try:
             client, current = self.session.client_for(device.identity, timeout=min(self.session.timeout, 1.5))
             info = client.query_device_info()
+            self._resume_approved_ad(current.identity, client)
             playing = collect_now_playing(client, self.content_sources)
             classification = self.classifier.classify(playing)
-            reason = self.parental.block_reason(playing, classification)
+            reason = self._playback_block_reason(current.identity, playing, classification)
             last_error = reason
             if reason:
                 self._enforce_on_client(current.identity, client, reason)
+                self.youtube.note_block(current.identity)
+                self.youtube.clear_after_home(current.identity)
                 playing = collect_now_playing(client, self.content_sources)
                 classification = self.classifier.classify(playing)
             if self._guard_youtube(current.identity, client):
@@ -685,9 +721,11 @@ class RemoteBackend:
     def _inspect_and_enforce(self, device: SavedDevice, client: RokuClient) -> str:
         playing = collect_now_playing(client, self.content_sources)
         classification = self.classifier.classify(playing)
-        reason = self.parental.block_reason(playing, classification)
+        reason = self._playback_block_reason(device.identity, playing, classification)
         if reason:
             self._enforce_on_client(device.identity, client, reason)
+            self.youtube.note_block(device.identity)
+            self.youtube.clear_after_home(device.identity)
         self._guard_youtube(device.identity, client)
         playing = collect_now_playing(client, self.content_sources)
         classification = self.classifier.classify(playing)
@@ -707,8 +745,9 @@ class RemoteBackend:
         return reason
 
     def _enforce_child_mode(self) -> None:
-        reason = self.parental.last_block_reason or self.parental.block_reason(
-            self._now_playing, self._classification
+        identity = self.session.info.identity if self.session.info is not None else ""
+        reason = self.parental.last_block_reason or self._playback_block_reason(
+            identity, self._now_playing, self._classification
         )
         if not reason:
             return
@@ -721,6 +760,9 @@ class RemoteBackend:
             return
         try:
             client.keypress("Home")
+            if self.session.info is not None:
+                self.youtube.note_block(self.session.info.identity)
+                self.youtube.clear_after_home(self.session.info.identity)
             self._enforce_cooldown_until = time.monotonic() + 0.4
             if self.session.info is not None:
                 self._device_cooldowns[self.session.info.identity] = self._enforce_cooldown_until
@@ -749,6 +791,59 @@ class RemoteBackend:
             ):
                 return True
         return False
+
+    def _youtube_active(self, client: RokuClient) -> bool:
+        try:
+            active = client.query_active_app()
+            player = client.query_media_player()
+        except RokuError:
+            return False
+        return is_youtube(
+            PlayerSample(
+                channel_id=active.app_id,
+                channel_name=active.name,
+                plugin_id=player.plugin_id,
+                plugin_name=player.plugin_name,
+            )
+        )
+
+    def _enforce_youtube_approval(self, identity: str, client: RokuClient) -> bool:
+        """Return True if YouTube is active. In child mode, send Home unless the video is approved."""
+        if not self._youtube_active(client):
+            return False
+        if not self.parental.settings.child_mode:
+            return True
+        playing = collect_now_playing(client, self.content_sources)
+        classification = self.classifier.classify(playing)
+        reason = self._playback_block_reason(identity, playing, classification)
+        if not reason:
+            self.parental.last_block_reason = ""
+        if reason:
+            self.parental.last_block_reason = reason
+            self._last_error = reason
+            self._enforce_on_client(identity, client, reason)
+            self.youtube.note_block(identity)
+            self.youtube.clear_after_home(identity)
+            name = self.session.store.find(identity)
+            label = name.name if name is not None and name.name else identity
+            self._notice = f"{reason} Returned {label} to Home."
+        return True
+
+    def _resume_approved_ad(self, identity: str, client: RokuClient) -> bool:
+        """Reopen YouTube when a blocked ID is later identified as an ad for approved content."""
+        if not self.parental.settings.child_mode or not self.parental.settings.youtube_approved_only:
+            return False
+        if not self.youtube.approved_ad_to_resume(identity, self.parental.video_approved):
+            return False
+        try:
+            if not self._youtube_active(client):
+                client.launch("837")
+            self.youtube.clear_block(identity)
+            self.youtube.reset_finish(identity)
+            self.parental.last_block_reason = ""
+            return True
+        except RokuError:
+            return False
 
     def _guard_youtube(self, identity: str, client: RokuClient) -> bool:
         """Return True if this TV is in YouTube. Send Home when a video finished."""
@@ -795,6 +890,8 @@ class RemoteBackend:
     ) -> None:
         try:
             client.keypress("Home")
+            self.youtube.note_block(identity)
+            self.youtube.clear_after_home(identity)
             if watch is not None:
                 watch.reset()
             self.youtube.reset_finish(identity)
@@ -803,6 +900,31 @@ class RemoteBackend:
             self._notice = f"{reason} Returned {label} to Home."
         except RokuError as exc:
             self._last_error = str(exc)
+
+    def _evaluate_playback(self, identity: str, playing: NowPlaying, classification) -> str:
+        reason = self._playback_block_reason(identity, playing, classification)
+        self.parental.last_block_reason = reason
+        return reason
+
+    def _playback_block_reason(self, identity: str, playing: NowPlaying, classification) -> str:
+        """Child-mode reason, including bounded YouTube loading and ad handling."""
+        if not self.parental.settings.child_mode:
+            return ""
+        app_id = playing.channel_id
+        if not app_id:
+            return ""
+        if app_id not in self.parental.settings.allowed_app_ids:
+            return f"{playing.channel_name} is not on the parent-approved channel list."
+        youtube = app_id == "837" or "youtube" in (playing.channel_name or "").strip().lower()
+        if youtube and self.parental.settings.youtube_approved_only:
+            lounge = str(playing.extra.get("youtube_lounge") or "")
+            if lounge != "connected" or not identity:
+                return "Child mode allows only parent-approved YouTube videos."
+            decision = self.youtube.child_decision(identity, self.parental.video_approved)
+            if decision == "block":
+                return "Child mode allows only parent-approved YouTube videos."
+            return ""
+        return self.parental.block_reason(playing, classification)
 
     def _enforce_on_client(self, identity: str, client: RokuClient, reason: str) -> None:
         now = time.monotonic()

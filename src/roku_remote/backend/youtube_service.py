@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from roku_remote.backend.content_sources import ContentHint
@@ -24,6 +26,15 @@ from roku_remote.backend.youtube_oauth import GoogleOAuth
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+LOAD_GRACE_S = 8.0
+AD_STATES = frozenset({"advertisement", "ad", "adskipped"})
+
+
+@dataclass
+class _PendingStart:
+    video_id: str
+    previous_id: str
+    deadline: float
 
 
 class YoutubeService:
@@ -44,6 +55,12 @@ class YoutubeService:
         self._errors: dict[str, str] = {}
         self._sign_in_url = ""
         self._restore_attempted: set[str] = set()
+        self._pending_starts: dict[str, _PendingStart] = {}
+        self._load_deadlines: dict[str, float] = {}
+        self._ad_deadlines: dict[str, float] = {}
+        self._active_content: dict[str, str] = {}
+        self._blocked_ids: dict[str, str] = {}
+        self.clock = time.monotonic
 
     def status(self, devices: list[tuple[str, str]]) -> YoutubeStatus:
         tvs = []
@@ -118,6 +135,7 @@ class YoutubeService:
         self._watches.pop(identity, None)
         self._errors.pop(identity, None)
         self._restore_attempted.discard(identity)
+        self._clear_child_tracking(identity)
 
     def forget(self, identity: str) -> None:
         self.disconnect(identity)
@@ -150,9 +168,30 @@ class YoutubeService:
         cleaned = video_id.strip()
         if not VIDEO_ID.match(cleaned):
             raise RokuError("That YouTube video id is not valid.")
+        previous = self.playback(identity)
         self._require_connected(identity).play_video(cleaned)
         # A video started from this remote is not an autoplay finish.
         self.reset_finish(identity)
+        now = self.clock()
+        pending = self._pending_starts.get(identity)
+        existing_deadline = self._load_deadlines.get(identity)
+        if pending is not None:
+            # A repeated Play must not extend the original start deadline.
+            pending.video_id = cleaned
+        elif existing_deadline is not None:
+            # The earlier start is still unresolved. Keep its deadline.
+            self._pending_starts[identity] = _PendingStart(
+                video_id=cleaned,
+                previous_id=previous.content_video_id or previous.video_id,
+                deadline=existing_deadline,
+            )
+        else:
+            self._pending_starts[identity] = _PendingStart(
+                video_id=cleaned,
+                previous_id=previous.content_video_id or previous.video_id,
+                deadline=now + LOAD_GRACE_S,
+            )
+            self._load_deadlines[identity] = self._pending_starts[identity].deadline
 
     def set_autoplay(self, identity: str, enabled: bool) -> None:
         self._require_connected(identity).set_autoplay(enabled)
@@ -167,6 +206,11 @@ class YoutubeService:
                 self._errors[identity] = str(exc)
 
     def observe_finish(self, identity: str) -> str:
+        pending = self._pending_starts.get(identity)
+        if pending is not None and self.clock() < pending.deadline:
+            # The ID change that completes an approved start is not the next video.
+            self.reset_finish(identity)
+            return ""
         playback = self.playback(identity)
         watch = self._watches.setdefault(identity, LoungeFinishWatch())
         return watch.observe(playback)
@@ -195,12 +239,26 @@ class YoutubeService:
         if not _is_youtube_channel(channel_id, channel_name):
             return None
         playback = self.playback(identity)
-        if not playback.connected or not playback.video_id:
-            return None
-        video = self.lookup(playback.video_id)
+        if playback.connected:
+            lounge_state = "connected"
+        elif self.is_paired(identity):
+            lounge_state = "disconnected"
+        else:
+            lounge_state = "unpaired"
+        shown_id = playback.video_id
+        if playback.ad_active or (playback.state or "").strip().lower() in AD_STATES:
+            shown_id = playback.content_video_id or shown_id
+        if not playback.connected or not shown_id:
+            return ContentHint(
+                title=None,
+                source="youtube-lounge",
+                extra={"youtube_lounge": lounge_state, "video_id": shown_id},
+                video_id=shown_id,
+            )
+        video = self.lookup(shown_id)
         extra = {
-            "video_id": playback.video_id,
-            "youtube_lounge": "connected",
+            "video_id": shown_id,
+            "youtube_lounge": lounge_state,
         }
         position_ms = None if playback.position_s is None else int(playback.position_s * 1000)
         duration_ms = None if playback.duration_s is None else int(playback.duration_s * 1000)
@@ -208,7 +266,7 @@ class YoutubeService:
             return ContentHint(
                 title=None,
                 source="youtube-lounge",
-                video_id=playback.video_id,
+                video_id=shown_id,
                 extra=extra,
                 playback_state=_roku_state(playback.state),
                 position_ms=position_ms,
@@ -224,7 +282,7 @@ class YoutubeService:
             title=video.title,
             description=description,
             source=video.source or "youtube-lounge",
-            video_id=playback.video_id,
+            video_id=shown_id,
             extra=extra,
             playback_state=_roku_state(playback.state),
             position_ms=position_ms,
@@ -272,6 +330,150 @@ class YoutubeService:
     def playlist_videos(self, playlist_id: str) -> tuple[YoutubeVideoInfo, ...]:
         token = self._require_token()
         return tuple(_video_info(item) for item in self.metadata.list_playlist_videos(token, playlist_id))
+
+    def child_decision(self, identity: str, approved: Callable[[str], bool]) -> str:
+        """Return allow, wait, or block for child-mode YouTube playback."""
+        playback = self.playback(identity)
+        if not playback.connected:
+            return "block"
+        now = self.clock()
+        state = (playback.state or "").strip().lower()
+        content_id = playback.content_video_id or ""
+        reported_id = playback.video_id or ""
+        if self._ad_active(playback):
+            return self._ad_decision(identity, playback, approved, now)
+
+        self._ad_deadlines.pop(identity, None)
+        if content_id and approved(content_id) and content_id != playback.ad_video_id:
+            self._confirm_approved(identity, content_id)
+            return "allow"
+        if reported_id and approved(reported_id) and reported_id != playback.ad_video_id:
+            self._confirm_approved(identity, reported_id)
+            return "allow"
+
+        load_deadline = self._load_deadlines.get(identity)
+        if load_deadline is not None and now >= load_deadline:
+            self._pending_starts.pop(identity, None)
+            return "block"
+
+        pending = self._pending_starts.get(identity)
+        if pending is not None and now < pending.deadline:
+            if (
+                reported_id
+                and reported_id not in {pending.video_id, pending.previous_id}
+                and not approved(reported_id)
+                and reported_id != playback.ad_video_id
+            ):
+                self._pending_starts.pop(identity, None)
+                return "block"
+            # Lounge can keep reporting the previous ID, including an unapproved one,
+            # until the approved start is reflected.
+            return "wait"
+        if pending is not None and now >= pending.deadline:
+            self._pending_starts.pop(identity, None)
+
+        if identity in self._load_deadlines:
+            if now < self._load_deadlines[identity]:
+                if reported_id and not approved(reported_id) and (
+                    pending is None or reported_id != pending.previous_id
+                ):
+                    return "block"
+                return "wait"
+            return "block"
+
+        # Opening the YouTube menu is not playback. Wait until a video starts.
+        if not reported_id and state not in {"playing", "starting", "buffering"}:
+            return "allow"
+
+        if not reported_id and state in {"playing", "starting", "buffering"}:
+            self._load_deadlines[identity] = now + LOAD_GRACE_S
+            return "wait"
+
+        if reported_id and not approved(reported_id):
+            return "block"
+        return "block"
+
+    def note_block(self, identity: str) -> None:
+        playback = self.playback(identity)
+        blocked = playback.video_id or playback.content_video_id
+        if blocked:
+            self._blocked_ids[identity] = blocked
+
+    def approved_ad_to_resume(self, identity: str, approved: Callable[[str], bool]) -> bool:
+        """True when Lounge later identifies the blocked ID as an ad for approved content."""
+        playback = self.playback(identity)
+        if not playback.connected or not self._ad_active(playback):
+            return False
+        content_id = playback.content_video_id or ""
+        if not content_id or not approved(content_id):
+            return False
+        blocked = self._blocked_ids.get(identity, "")
+        ad_id = playback.ad_video_id or playback.video_id
+        return bool(blocked) and blocked in {ad_id, playback.video_id}
+
+    def clear_block(self, identity: str) -> None:
+        self._blocked_ids.pop(identity, None)
+
+    def clear_after_home(self, identity: str) -> None:
+        """Drop start and load timers after Home, but remember a blocked ID for ad recovery."""
+        self._pending_starts.pop(identity, None)
+        self._load_deadlines.pop(identity, None)
+        self._ad_deadlines.pop(identity, None)
+        self._active_content.pop(identity, None)
+
+    def _ad_active(self, playback: LoungePlayback) -> bool:
+        state = (playback.state or "").strip().lower()
+        return playback.ad_active or state in AD_STATES or (
+            bool(playback.ad_video_id) and playback.video_id == playback.ad_video_id
+        )
+
+    def _ad_decision(
+        self,
+        identity: str,
+        playback: LoungePlayback,
+        approved: Callable[[str], bool],
+        now: float,
+    ) -> str:
+        content_id = playback.content_video_id or ""
+        reported_id = playback.video_id or ""
+        if not content_id and reported_id and reported_id != playback.ad_video_id and approved(reported_id):
+            # The ad state kept the content video ID in the normal now-playing field.
+            content_id = reported_id
+        if content_id and approved(content_id):
+            self._active_content[identity] = content_id
+            self._ad_deadlines.pop(identity, None)
+            return "allow"
+        if content_id and not approved(content_id):
+            return "block"
+        deadline = self._ad_deadlines.get(identity)
+        if deadline is None:
+            self._ad_deadlines[identity] = now + LOAD_GRACE_S
+            return "wait"
+        return "wait" if now < deadline else "block"
+
+    def _confirm_approved(self, identity: str, video_id: str) -> None:
+        self._active_content[identity] = video_id
+        self._pending_starts.pop(identity, None)
+        self._load_deadlines.pop(identity, None)
+        self._ad_deadlines.pop(identity, None)
+        self._blocked_ids.pop(identity, None)
+
+    def _clear_child_tracking(self, identity: str) -> None:
+        self._pending_starts.pop(identity, None)
+        self._load_deadlines.pop(identity, None)
+        self._ad_deadlines.pop(identity, None)
+        self._active_content.pop(identity, None)
+        self._blocked_ids.pop(identity, None)
+
+    def approved_videos(self, video_ids: list[str]) -> tuple[YoutubeVideoInfo, ...]:
+        items: list[YoutubeVideoInfo] = []
+        for video_id in video_ids:
+            video = self.lookup(video_id)
+            if video is None:
+                items.append(YoutubeVideoInfo(video_id=video_id, title=video_id, kind="video"))
+            else:
+                items.append(_video_info(video))
+        return tuple(items)
 
     def liked_videos(self) -> tuple[YoutubeVideoInfo, ...]:
         token = self._require_token()
