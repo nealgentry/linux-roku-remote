@@ -22,7 +22,8 @@
   min-width: 76px;
 }
 
-.channel-row {
+.channel-row,
+.device-row {
   padding: 10px;
 }
 

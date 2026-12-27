@@ -15,7 +15,7 @@ from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
 from roku_remote.backend.api import RemoteBackend, default_backend
 from roku_remote.backend.errors import RokuError
-from roku_remote.backend.models import ChannelInfo, RemoteSnapshot
+from roku_remote.backend.models import ChannelInfo, DeviceOverview, FoundDeviceSummary, RemoteSnapshot
 from roku_remote.frontend.worker import run_in_thread
 
 CSS_PATH = Path(__file__).with_name("style.css")
@@ -30,12 +30,14 @@ class RemoteWindow(Adw.ApplicationWindow):
         backend: RemoteBackend | None = None,
     ) -> None:
         super().__init__(application=app, title="Roku Remote")
-        self.set_default_size(480, 820)
+        self.set_default_size(520, 860)
         self.backend = backend or default_backend()
         self.snapshot = self.backend.snapshot()
         self._icon_cache: dict[str, Gdk.Texture] = {}
         self._updating_devices = False
         self._updating_parent = False
+        self._group_ids: set[str] = set()
+        self._updating_group = False
         self._load_css()
         self._build_ui()
         self._bind_keys()
@@ -62,8 +64,8 @@ class RemoteWindow(Adw.ApplicationWindow):
         header.pack_start(self.device_dropdown)
 
         scan_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
-        scan_button.set_tooltip_text("Scan the local network")
-        scan_button.connect("clicked", lambda *_: self._run(self.backend.scan, "Scanning…"))
+        scan_button.set_tooltip_text("Search this local network for Rokus to add")
+        scan_button.connect("clicked", lambda *_: self._scan())
         header.pack_start(scan_button)
 
         add_button = Gtk.Button.new_from_icon_name("list-add-symbolic")
@@ -82,9 +84,14 @@ class RemoteWindow(Adw.ApplicationWindow):
         toolbar.add_top_bar(self.banner)
 
         self.stack = Adw.ViewStack()
-        self.stack.add_titled(self._build_remote_page(), "remote", "Remote")
-        self.stack.add_titled(self._build_channels_page(), "channels", "Channels")
-        self.stack.add_titled(self._build_parent_page(), "parent", "Parent")
+        remote_page = self.stack.add_titled(self._build_remote_page(), "remote", "Remote")
+        devices_page = self.stack.add_titled(self._build_devices_page(), "devices", "Devices")
+        channels_page = self.stack.add_titled(self._build_channels_page(), "channels", "Channels")
+        parent_page = self.stack.add_titled(self._build_parent_page(), "parent", "Parent")
+        remote_page.set_icon_name("media-playback-start-symbolic")
+        devices_page.set_icon_name("network-wireless-symbolic")
+        channels_page.set_icon_name("view-grid-symbolic")
+        parent_page.set_icon_name("channel-secure-symbolic")
 
         switcher = Adw.ViewSwitcher()
         switcher.set_stack(self.stack)
@@ -173,6 +180,61 @@ class RemoteWindow(Adw.ApplicationWindow):
         column.append(text_box)
 
         scrolled.set_child(column)
+        return scrolled
+
+    def _build_devices_page(self) -> Gtk.Widget:
+        scrolled = Gtk.ScrolledWindow()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.add_css_class("remote-shell")
+        title = Gtk.Label(label="TVs on this network", xalign=0)
+        title.add_css_class("title-2")
+        box.append(title)
+        self.scan_status = Gtk.Label(xalign=0)
+        self.scan_status.set_wrap(True)
+        self.scan_status.add_css_class("dim-label")
+        box.append(self.scan_status)
+        scan = Gtk.Button(label="Search for devices")
+        scan.add_css_class("suggested-action")
+        scan.connect("clicked", lambda *_: self._scan())
+        box.append(scan)
+
+        found_label = Gtk.Label(label="Found, not yet added", xalign=0)
+        found_label.add_css_class("title-4")
+        box.append(found_label)
+        self.found_list = Gtk.ListBox()
+        self.found_list.add_css_class("boxed-list")
+        box.append(self.found_list)
+
+        saved_label = Gtk.Label(label="Saved TVs", xalign=0)
+        saved_label.add_css_class("title-4")
+        box.append(saved_label)
+        self.saved_list = Gtk.ListBox()
+        self.saved_list.add_css_class("boxed-list")
+        box.append(self.saved_list)
+
+        group_label = Gtk.Label(label="Control selected TVs together", xalign=0)
+        group_label.add_css_class("title-4")
+        box.append(group_label)
+        group_note = Gtk.Label(
+            label="Check the TVs that should receive the next group command. Parental controls still apply on every TV.",
+            xalign=0,
+        )
+        group_note.set_wrap(True)
+        group_note.add_css_class("dim-label")
+        box.append(group_note)
+        group_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        group_row.set_halign(Gtk.Align.CENTER)
+        for label, key in (("Home", "Home"), ("Play", "Play"), ("Mute", "VolumeMute")):
+            button = Gtk.Button(label=label)
+            button.add_css_class("side-button")
+            button.connect("clicked", lambda *_, item=key: self._group_key(item))
+            group_row.append(button)
+        power = Gtk.Button(label="Power")
+        power.add_css_class("side-button")
+        power.connect("clicked", lambda *_: self._group_power())
+        group_row.append(power)
+        box.append(group_row)
+        scrolled.set_child(box)
         return scrolled
 
     def _build_channels_page(self) -> Gtk.Widget:
@@ -300,13 +362,23 @@ class RemoteWindow(Adw.ApplicationWindow):
     def _startup(self, initial_address: str | None) -> bool:
         if initial_address:
             self._run(lambda: self.backend.add_device(initial_address), "Connecting…")
+            self._run(self.backend.scan, "Searching this network…")
         elif self.snapshot.devices:
             identity = self.snapshot.selected_identity or self.snapshot.devices[0].identity
             self._run(lambda: self.backend.select_device(identity), "Connecting…")
-            self._run(self.backend.scan, "Scanning…")
+            self._run(self.backend.scan, "Searching this network…")
         else:
-            self._run(self.backend.scan, "Scanning…")
+            self._scan()
         return False
+
+    def _scan(self) -> None:
+        def done(snapshot: RemoteSnapshot) -> None:
+            self._apply(snapshot)
+            self.stack.set_visible_child_name("devices")
+            if snapshot.scan_message:
+                self._toast(snapshot.scan_message)
+
+        self._run(self.backend.scan, "Searching this network…", done=done)
 
     def _poll(self) -> bool:
         def work():
@@ -569,6 +641,7 @@ class RemoteWindow(Adw.ApplicationWindow):
             self.now_detail.set_text(snapshot.connection_state)
             self.now_reason.set_text(snapshot.last_error)
         self._render_channels()
+        self._render_devices(snapshot)
         self._render_parent(snapshot)
         error = snapshot.last_error
         if error:
@@ -591,6 +664,134 @@ class RemoteWindow(Adw.ApplicationWindow):
                 self.device_dropdown.set_selected(index)
                 break
         self._updating_devices = False
+
+    def _render_devices(self, snapshot: RemoteSnapshot) -> None:
+        self.scan_status.set_text(
+            snapshot.scan_message
+            or "Search looks only on this computer's local network, using discovery and a direct Roku check."
+        )
+        self._fill_found_list(snapshot.found_devices)
+        self._fill_saved_list(snapshot.overviews)
+
+    def _fill_found_list(self, devices: tuple[FoundDeviceSummary, ...]) -> None:
+        self._clear_list(self.found_list)
+        if not devices:
+            empty = Gtk.ListBoxRow()
+            empty.set_child(Gtk.Label(label="No new Rokus waiting to be added", xalign=0))
+            self.found_list.append(empty)
+            return
+        for device in devices:
+            row = Gtk.ListBoxRow()
+            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            line.add_css_class("device-row")
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_hexpand(True)
+            text.append(Gtk.Label(label=device.label(), xalign=0))
+            detail = device.model_name or "Roku"
+            if device.source == "ecp-scan":
+                detail += " · found by local address check"
+            elif device.source == "ssdp":
+                detail += " · found by network discovery"
+            subtitle = Gtk.Label(label=detail, xalign=0)
+            subtitle.add_css_class("dim-label")
+            text.append(subtitle)
+            line.append(text)
+            add = Gtk.Button(label="Add")
+            add.add_css_class("suggested-action")
+            add.connect("clicked", lambda *_, item=device: self._add_found(item))
+            line.append(add)
+            row.set_child(line)
+            self.found_list.append(row)
+
+    def _fill_saved_list(self, overviews: tuple[DeviceOverview, ...]) -> None:
+        known = {item.identity for item in overviews}
+        self._group_ids &= known
+        self._clear_list(self.saved_list)
+        if not overviews:
+            empty = Gtk.ListBoxRow()
+            empty.set_child(Gtk.Label(label="No saved TVs yet", xalign=0))
+            self.saved_list.append(empty)
+            return
+        self._updating_group = True
+        for overview in overviews:
+            row = Gtk.ListBoxRow()
+            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            line.add_css_class("device-row")
+            check = Gtk.CheckButton()
+            check.set_active(overview.identity in self._group_ids)
+            check.set_tooltip_text("Include this TV in group commands")
+            check.connect("toggled", lambda button, item=overview: self._toggle_group(item.identity, button.get_active()))
+            line.append(check)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_hexpand(True)
+            title = overview.label()
+            if overview.selected:
+                title += " · controlling"
+            text.append(Gtk.Label(label=title, xalign=0))
+            playing = overview.now_playing
+            if overview.connected:
+                detail = f"{playing.channel_name or 'Unknown channel'} · {playing.title_label()} · {playing.playback_state}"
+            else:
+                detail = overview.last_error or "Not reachable"
+            subtitle = Gtk.Label(label=detail, xalign=0)
+            subtitle.add_css_class("dim-label")
+            subtitle.set_wrap(True)
+            text.append(subtitle)
+            if overview.last_block_reason:
+                blocked = Gtk.Label(label=overview.last_block_reason, xalign=0)
+                blocked.add_css_class("dim-label")
+                blocked.set_wrap(True)
+                text.append(blocked)
+            line.append(text)
+            control = Gtk.Button(label="Control")
+            control.connect("clicked", lambda *_, item=overview: self._control_device(item.identity))
+            line.append(control)
+            forget = Gtk.Button(label="Forget")
+            forget.connect("clicked", lambda *_, item=overview: self._forget_device(item.identity))
+            line.append(forget)
+            row.set_child(line)
+            self.saved_list.append(row)
+        self._updating_group = False
+
+    def _clear_list(self, listbox: Gtk.ListBox) -> None:
+        while True:
+            row = listbox.get_row_at_index(0)
+            if row is None:
+                break
+            listbox.remove(row)
+
+    def _add_found(self, device: FoundDeviceSummary) -> None:
+        self._run(lambda: self.backend.add_found_device(device.address), f"Adding {device.name}…")
+
+    def _control_device(self, identity: str) -> None:
+        self.stack.set_visible_child_name("remote")
+        self._run(lambda: self.backend.select_device(identity), "Switching TVs…")
+
+    def _forget_device(self, identity: str) -> None:
+        self._group_ids.discard(identity)
+        self._run(lambda: self.backend.forget_device(identity), "Removing TV…")
+
+    def _toggle_group(self, identity: str, active: bool) -> None:
+        if self._updating_group:
+            return
+        if active:
+            self._group_ids.add(identity)
+        else:
+            self._group_ids.discard(identity)
+
+    def _group_key(self, key: str) -> None:
+        identities = list(self._group_ids)
+        if not identities:
+            self._show_error("Check at least one TV for group control.")
+            return
+        self._run(lambda: self.backend.send_key_to_devices(identities, key), "Sending to selected TVs…")
+
+    def _group_power(self) -> None:
+        identities = list(self._group_ids)
+        if not identities:
+            self._show_error("Check at least one TV for group control.")
+            return
+        self._run(lambda: self.backend.power_toggle_devices(identities), "Sending power…")
 
     def _render_parent(self, snapshot: RemoteSnapshot) -> None:
         parental = snapshot.parental
