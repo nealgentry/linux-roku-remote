@@ -128,6 +128,7 @@ class ParentalStatus:
     allowed_app_ids: tuple[str, ...] = ()
     allow_unknown_app_ids: tuple[str, ...] = ()
     last_block_reason: str = ""
+    youtube_home_on_finish: bool = True
 
 
 @dataclass(frozen=True)
@@ -171,3 +172,5 @@ class RemoteSnapshot:
     found_devices: tuple[FoundDeviceSummary, ...] = ()
     overviews: tuple[DeviceOverview, ...] = ()
     scan_message: str = ""
+    notice: str = ""
+    youtube_watch_active: bool = False

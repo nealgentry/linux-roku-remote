@@ -25,6 +25,7 @@ class ParentalSettings:
     educational_only: bool = True
     allowed_app_ids: list[str] = field(default_factory=list)
     allow_unknown_app_ids: list[str] = field(default_factory=list)
+    youtube_home_on_finish: bool = True
 
     @property
     def pin_set(self) -> bool:
@@ -52,6 +53,7 @@ class ParentalStore:
             educational_only=bool(payload.get("educational_only", True)),
             allowed_app_ids=[str(item) for item in payload.get("allowed_app_ids") or []],
             allow_unknown_app_ids=[str(item) for item in payload.get("allow_unknown_app_ids") or []],
+            youtube_home_on_finish=bool(payload.get("youtube_home_on_finish", True)),
         )
 
     def save(self) -> None:
@@ -63,6 +65,7 @@ class ParentalStore:
             "educational_only": self.settings.educational_only,
             "allowed_app_ids": list(self.settings.allowed_app_ids),
             "allow_unknown_app_ids": list(self.settings.allow_unknown_app_ids),
+            "youtube_home_on_finish": self.settings.youtube_home_on_finish,
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -93,6 +96,7 @@ class ParentalController:
             allowed_app_ids=tuple(settings.allowed_app_ids),
             allow_unknown_app_ids=tuple(settings.allow_unknown_app_ids),
             last_block_reason=self.last_block_reason,
+            youtube_home_on_finish=settings.youtube_home_on_finish,
         )
 
     def set_pin(self, new_pin: str, current_pin: str | None = None) -> None:
@@ -146,6 +150,11 @@ class ParentalController:
     def set_allow_unknown(self, app_ids: list[str]) -> None:
         self.require_parent()
         self.settings.allow_unknown_app_ids = sorted({item.strip() for item in app_ids if item.strip()})
+        self.store.save()
+
+    def set_youtube_home_on_finish(self, enabled: bool) -> None:
+        self.require_parent()
+        self.settings.youtube_home_on_finish = enabled
         self.store.save()
 
     def channel_allowed(self, app_id: str) -> bool:
