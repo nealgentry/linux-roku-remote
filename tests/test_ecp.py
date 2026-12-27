@@ -72,7 +72,7 @@ class MockRokuClientTests(unittest.TestCase):
         self.assertTrue(info.supports_audio_volume_control)
         apps = self.client.query_apps()
         names = [app.name for app in apps]
-        self.assertEqual(names, ["Netflix", "Prime Video", "YouTube"])
+        self.assertEqual(names, ["Netflix", "PBS Kids", "Prime Video", "YouTube"])
         active = self.client.query_active_app()
         self.assertEqual(active.name, "Roku")
 

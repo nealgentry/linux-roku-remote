@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "No graphical display")
 class GuiImportTests(unittest.TestCase):
     def test_gtk_window_module_imports(self) -> None:
-        from roku_remote.application import RokuRemoteApp
-        from roku_remote.window import RemoteWindow
+        from roku_remote.frontend.application import RokuRemoteApp
+        from roku_remote.frontend.window import RemoteWindow
 
         self.assertTrue(callable(RokuRemoteApp))
         self.assertTrue(callable(RemoteWindow))

@@ -81,7 +81,13 @@ class MockRoku:
             {"id": "12", "name": "Netflix", "type": "appl", "version": "1.0"},
             {"id": "837", "name": "YouTube", "type": "appl", "version": "2.0"},
             {"id": "13", "name": "Prime Video", "type": "appl", "version": "3.0"},
+            {"id": "23353", "name": "PBS Kids", "type": "appl", "version": "1.0"},
         ]
+        self.playback_state = "pause"
+        self.program_title = ""
+        self.program_description = ""
+        self.program_ratings = ""
+        self.tuner_active = False
         self._httpd = ThreadingHTTPServer((host, port), self._handler())
         self._httpd.mock = self  # type: ignore[attr-defined]
         self.port = int(self._httpd.server_address[1])
@@ -174,9 +180,22 @@ class MockRoku:
                     self._xml(mock.active_app_xml())
                     return
                 if path == "/query/media-player":
+                    self._xml(mock.media_player_xml())
+                    return
+                if path == "/query/tv-active-channel":
+                    if mock.restricted:
+                        self._status(403, b"Forbidden")
+                        return
+                    self._xml(mock.tv_channel_xml())
+                    return
+                if path == "/query/audio-device":
+                    if mock.restricted:
+                        self._status(403, b"Forbidden")
+                        return
+                    muted = "true" if mock.muted else "false"
                     self._xml(
-                        '<player error="false" state="pause"><position>1000 ms</position>'
-                        "<duration>5000 ms</duration></player>"
+                        f"<audio-device><global><muted>{muted}</muted>"
+                        f"<volume>{mock.volume}</volume></global></audio-device>"
                     )
                     return
                 if path.startswith("/query/icon/"):
@@ -263,6 +282,34 @@ class MockRoku:
             )
         return "<active-app><app>Roku</app></active-app>"
 
+    def media_player_xml(self) -> str:
+        plugin = ""
+        if self.active_app_id:
+            plugin = (
+                f'<plugin id="{escape(self.active_app_id)}" name="{escape(self.active_app_name)}" '
+                'bandwidth="1000 bps"/>'
+            )
+        return (
+            f'<player error="false" state="{escape(self.playback_state)}">'
+            f"{plugin}<position>1000 ms</position><duration>5000 ms</duration>"
+            "<is_live>false</is_live></player>"
+        )
+
+    def tv_channel_xml(self) -> str:
+        title = f"<program-title>{escape(self.program_title)}</program-title>" if self.program_title else ""
+        description = (
+            f"<program-description>{escape(self.program_description)}</program-description>"
+            if self.program_description
+            else ""
+        )
+        ratings = f"<program-ratings>{escape(self.program_ratings)}</program-ratings>" if self.program_ratings else ""
+        active = "true" if self.tuner_active else "false"
+        return (
+            "<tv-channel><channel><number>1.1</number><name>PBS</name>"
+            f"<active-input>{active}</active-input>{title}{description}{ratings}"
+            "</channel></tv-channel>"
+        )
+
     def handle_key(self, action: str, key: str) -> None:
         self.keys.append(f"{action}:{key}")
         if action != "keypress":
@@ -291,6 +338,15 @@ class MockRoku:
             return
         if key == "VolumeMute":
             self.muted = not self.muted
+            return
+        if key == "Home":
+            self.active_app_id = ""
+            self.active_app_name = "Roku"
+            self.tuner_active = False
+            self.playback_state = "close"
+            return
+        if key == "Play":
+            self.playback_state = "play" if self.playback_state != "play" else "pause"
 
     def launch(self, app_id: str) -> None:
         self.launched.append(app_id)
@@ -298,9 +354,12 @@ class MockRoku:
             if app["id"] == app_id:
                 self.active_app_id = app_id
                 self.active_app_name = app["name"]
+                self.playback_state = "play"
+                self.tuner_active = False
                 return
         self.active_app_id = app_id
         self.active_app_name = app_id
+        self.playback_state = "play"
 
 
 def serve_forever() -> None:
