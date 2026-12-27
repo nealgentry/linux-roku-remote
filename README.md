@@ -1,19 +1,58 @@
 # Roku Remote
 
-A native Linux desktop remote for Roku players and Roku TVs. It talks to devices on your local network with Roku's official [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/debugging/external-control-api.md). The interface is GTK 4 and libadwaita, so it fits Fedora, GNOME, and other Linux desktops.
+A native Linux remote for Roku TVs and players. It is meant to run on a desktop or on a small Linux computer inside a handheld Wi-Fi remote. The interface is GTK 4 and libadwaita. Device control uses Roku's official [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/debugging/external-control-api.md).
+
+The project is split in two:
+
+- **Backend**: discovery, ECP, reconnection, now-playing, parental rules, and the content agent
+- **Frontend**: the GTK interface only
+
+The frontend talks to the backend through the interface in [docs/BACKEND_API.md](docs/BACKEND_API.md).
 
 ## Features
 
-- Discover Roku devices with SSDP, or add one by IP address
-- Remember devices between launches
-- Navigate with the directional pad, OK, Back, Home, and Options
-- Play, rewind, fast-forward, and instant replay
-- Volume up, volume down, and mute
-- Power toggle on Roku TVs and players that support TV power control
-- List installed channels, search them, and launch one
-- Send text to the on-screen keyboard
-- Keyboard shortcuts for the main remote keys
-- Clear errors when a device is unreachable or **Control by mobile apps** is restricted
+- Control Roku TVs over the home Wi-Fi network
+- Discover devices, add one by IP, switch between several TVs, and reconnect if a TV drops off the network
+- Show device status and playback information
+- Show the program title only when Roku, or a registered content source, actually reports one
+- Parent PIN, child mode, and a parent-selected channel list
+- A small local content agent that, in child mode, stops programs that are not confirmed educational
+- Layout sized for a small touchscreen as well as a desktop
+- Navigation, playback, volume, mute, power where supported, channel launch, and text input
+
+## What Roku actually reports
+
+ECP can report:
+
+- The active channel name and id (`query/active-app`)
+- Playback state, position, duration, and stream format (`query/media-player`)
+- Device name, model, and power mode (`query/device-info`)
+- Volume and mute on devices that support `query/audio-device`
+- For the Roku TV tuner, often the current program title, description, and rating (`query/tv-active-channel`)
+
+ECP usually does **not** report the movie or episode title inside Netflix, YouTube, Prime Video, and similar channels. When the title is missing, the app shows **Unknown title**. It does not guess.
+
+In child mode, unknown content is treated conservatively: playback is stopped unless a parent explicitly allows unknown titles for that channel.
+
+## Parental controls and the content agent
+
+1. Open **Parent**.
+2. Set a 4 to 8 digit PIN.
+3. Choose the channels children may use.
+4. Leave **Educational only** on if the agent should stop non-educational programs.
+5. Turn on **Child mode**.
+
+The default agent is a tiny local bag-of-words model in `src/roku_remote/backend/educational_model.json`. It needs no extra packages and can run on a small Linux computer. Replace it by passing another classifier into `RemoteBackend`, or by setting `ROKU_REMOTE_CLASSIFIER=package.module:ClassName`.
+
+The agent can only judge metadata the backend actually has. If the title is unknown, the classification is unknown.
+
+## Limitations
+
+- The remote and the TV must be on the same local network. This first version does not control a Roku over the internet.
+- A child can still use the original Roku remote, the TV buttons, or the official Roku phone app. This software can send Home when it sees blocked content, but it cannot lock the TV hardware.
+- Child mode hides blocked channels in this app. The Roku home screen on the TV still lists every installed channel.
+- Educational classification is only as good as the available title and description.
+- **Control by mobile apps** must be Enabled on the Roku for keypress, launch, and several queries.
 
 ## Requirements
 
@@ -22,9 +61,7 @@ A native Linux desktop remote for Roku players and Roku TVs. It talks to devices
 - libadwaita 1.4 or newer
 - PyGObject
 
-The computer and the Roku must be on the same local network. ECP uses TCP port 8060. Discovery uses SSDP multicast on UDP port 1900.
-
-On the Roku, open **Settings → System → Advanced system settings → Control by mobile apps** and choose **Enabled**. If that setting is Limited or Disabled, the remote can still read device information, but navigation, channel launch, and similar commands are rejected.
+ECP uses TCP port 8060. Discovery uses SSDP multicast on UDP port 1900.
 
 ## Install on Fedora
 
@@ -65,21 +102,12 @@ Connect to a known address:
 ## Use the remote
 
 1. Start **Roku Remote**.
-2. Wait for the network scan, or choose **Add by IP** and enter the address from the Roku network screen.
-3. Pick a saved device from the header menu.
-4. Use the on-screen remote, or the keyboard:
-   - Arrow keys: move
-   - Enter: OK
-   - Esc: Back
-   - Backspace: delete
-   - Home: Home
-   - Space: Play/Pause
-   - `+` / `-`: volume
-   - `M`: mute
-5. Search the channel list and choose **Launch**.
-6. Type in **Send text** while a Roku keyboard screen is open.
+2. Scan, or add a TV by IP.
+3. Switch TVs from the header menu.
+4. Use **Remote** for playback and **Channels** to launch an allowed channel.
+5. Open **Parent** to set the PIN and child-mode rules.
 
-Saved devices are stored in `~/.config/roku-remote/devices.json`.
+Saved devices are stored in `~/.config/roku-remote/devices.json`. Parental settings are stored in `~/.config/roku-remote/parental.json`. The PIN is stored as a salted hash.
 
 ## Uninstall
 
@@ -89,20 +117,20 @@ Saved devices are stored in `~/.config/roku-remote/devices.json`.
 
 ## Development
 
-Run the test suite against the included mock Roku:
+Run every test:
 
 ```bash
-python3 -m unittest discover -s tests -v
+make test
 ```
 
-Start a mock device for UI work:
+Backend tests do not need GTK. Frontend tests launch the window when a display is available.
+
+Start a mock device:
 
 ```bash
 PYTHONPATH=src:. python3 -m tests.mock_roku --port 8060 --ssdp-port 19000
 ./scripts/roku-remote --connect 127.0.0.1:8060
 ```
-
-The mock can simulate a restricted **Control by mobile apps** setting with `--restricted`.
 
 ## License
 

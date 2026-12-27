@@ -1,13 +1,19 @@
 PYTHON ?= python3
 PREFIX ?= $(HOME)/.local
 
-.PHONY: run test install uninstall mock
+.PHONY: run test test-backend test-frontend install uninstall mock
 
 run:
 	./scripts/roku-remote
 
 test:
 	PYTHONPATH=src:. $(PYTHON) -m unittest discover -s tests -v
+
+test-backend:
+	PYTHONPATH=src:. $(PYTHON) -m unittest tests.test_ecp tests.test_backend -v
+
+test-frontend:
+	PYTHONPATH=src:. $(PYTHON) -m unittest tests.test_gui tests.test_backend.FrontendContractTests -v
 
 install:
 	PREFIX=$(PREFIX) ./scripts/install.sh
