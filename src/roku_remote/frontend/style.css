@@ -1,0 +1,31 @@
+.remote-shell {
+  padding: 12px;
+}
+
+.dpad-button {
+  min-width: 72px;
+  min-height: 72px;
+  border-radius: 999px;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.ok-button {
+  min-width: 84px;
+  min-height: 84px;
+  border-radius: 999px;
+  font-weight: 800;
+}
+
+.side-button {
+  min-height: 48px;
+  min-width: 76px;
+}
+
+.channel-row {
+  padding: 10px;
+}
+
+.device-subtitle {
+  opacity: 0.75;
+}
