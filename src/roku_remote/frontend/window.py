@@ -313,6 +313,27 @@ class RemoteWindow(Adw.ApplicationWindow):
         self.youtube_now = Gtk.Label(xalign=0)
         self.youtube_now.set_wrap(True)
         box.append(self.youtube_now)
+        current_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        approve_current = Gtk.Button(label="Approve current video")
+        approve_current.connect("clicked", lambda *_: self._approve_current_video())
+        remove_current = Gtk.Button(label="Remove current approval")
+        remove_current.connect("clicked", lambda *_: self._remove_current_video())
+        current_row.append(approve_current)
+        current_row.append(remove_current)
+        box.append(current_row)
+        approved_label = Gtk.Label(label="Approved videos", xalign=0)
+        approved_label.add_css_class("title-4")
+        box.append(approved_label)
+        approved_help = Gtk.Label(
+            label="In child mode, only these videos can play. A child can start one from this list.",
+            xalign=0,
+        )
+        approved_help.set_wrap(True)
+        approved_help.add_css_class("dim-label")
+        box.append(approved_help)
+        self.approved_list = Gtk.ListBox()
+        self.approved_list.add_css_class("boxed-list")
+        box.append(self.approved_list)
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for label, method in (
             ("Play", "youtube_play"),
@@ -522,7 +543,9 @@ class RemoteWindow(Adw.ApplicationWindow):
     def _watch_playback(self) -> bool:
         if not self.snapshot.devices:
             return True
-        if not self.snapshot.parental.youtube_home_on_finish:
+        watching_finish = self.snapshot.parental.youtube_home_on_finish
+        watching_approval = self.snapshot.parental.child_mode
+        if not watching_finish and not watching_approval:
             return True
         if not self.snapshot.youtube_watch_active and not self._any_youtube_overview():
             return True
@@ -1018,6 +1041,7 @@ class RemoteWindow(Adw.ApplicationWindow):
         self.youtube_autoplay.set_active(snapshot.parental.youtube_disable_autoplay)
         self.youtube_approved_only.set_active(snapshot.parental.youtube_approved_only)
         self._updating_youtube = False
+        self._fill_approved_list(snapshot)
         self._fill_youtube_list(self._youtube_videos, snapshot)
 
     def _fill_youtube_list(self, items: tuple[YoutubeVideoInfo, ...], snapshot: RemoteSnapshot) -> None:
@@ -1044,14 +1068,21 @@ class RemoteWindow(Adw.ApplicationWindow):
                 open_button.connect("clicked", lambda *_, playlist=item: self._open_playlist(playlist.video_id))
                 line.append(open_button)
             elif item.kind == "video":
+                parent = snapshot.parental.parent_unlocked or not snapshot.parental.pin_set
                 if item.video_id in approved:
                     line.append(Gtk.Label(label="Approved"))
-                approve = Gtk.Button(label="Approve")
-                approve.connect("clicked", lambda *_, video=item: self._approve_video(video.video_id))
-                play = Gtk.Button(label="Play on TV")
-                play.connect("clicked", lambda *_, video=item: self._play_youtube_video(video.video_id))
-                line.append(approve)
-                line.append(play)
+                if parent:
+                    approve = Gtk.Button(label="Approve")
+                    approve.connect("clicked", lambda *_, video=item: self._approve_video(video.video_id))
+                    line.append(approve)
+                    if item.video_id in approved:
+                        remove = Gtk.Button(label="Remove")
+                        remove.connect("clicked", lambda *_, video=item: self._remove_video(video.video_id))
+                        line.append(remove)
+                if parent or item.video_id in approved or not snapshot.parental.child_mode:
+                    play = Gtk.Button(label="Play on TV")
+                    play.connect("clicked", lambda *_, video=item: self._play_youtube_video(video.video_id))
+                    line.append(play)
             row.set_child(line)
             self.youtube_list.append(row)
 
@@ -1155,8 +1186,55 @@ class RemoteWindow(Adw.ApplicationWindow):
     def _open_playlist(self, playlist_id: str) -> None:
         self._browse_youtube(lambda: self.backend.youtube_playlist_videos(playlist_id))
 
+    def _fill_approved_list(self, snapshot: RemoteSnapshot) -> None:
+        self._clear_list(self.approved_list)
+        try:
+            items = self.backend.approved_youtube_videos()
+        except RokuError:
+            items = ()
+        if not items:
+            empty = Gtk.ListBoxRow()
+            empty.set_child(Gtk.Label(label="No approved videos yet", xalign=0))
+            self.approved_list.append(empty)
+            return
+        parent = snapshot.parental.parent_unlocked or not snapshot.parental.pin_set
+        for item in items:
+            row = Gtk.ListBoxRow()
+            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_hexpand(True)
+            text.append(Gtk.Label(label=item.title, xalign=0))
+            subtitle = Gtk.Label(label=item.channel_title or item.video_id, xalign=0)
+            subtitle.add_css_class("dim-label")
+            text.append(subtitle)
+            line.append(text)
+            play = Gtk.Button(label="Play")
+            play.add_css_class("suggested-action")
+            play.connect("clicked", lambda *_, video=item: self._play_youtube_video(video.video_id))
+            line.append(play)
+            if parent:
+                remove = Gtk.Button(label="Remove")
+                remove.connect("clicked", lambda *_, video=item: self._remove_video(video.video_id))
+                line.append(remove)
+            row.set_child(line)
+            self.approved_list.append(row)
+
     def _approve_video(self, video_id: str) -> None:
         self._run(lambda: self.backend.approve_youtube_video(video_id), "Saving approval…")
+
+    def _approve_current_video(self) -> None:
+        identity = self.snapshot.selected_identity or None
+        self._run(lambda: self.backend.approve_current_youtube_video(identity), "Approving current video…")
+
+    def _remove_current_video(self) -> None:
+        selected = next((item for item in self.snapshot.youtube.tvs if item.identity == self.snapshot.selected_identity), None)
+        if selected is None or not selected.video_id:
+            self._show_error("No YouTube video is identified on this TV yet.")
+            return
+        self._remove_video(selected.video_id)
+
+    def _remove_video(self, video_id: str) -> None:
+        self._run(lambda: self.backend.unapprove_youtube_video(video_id), "Removing approval…")
 
     def _play_youtube_video(self, video_id: str) -> None:
         identity = self.snapshot.selected_identity or None
