@@ -1,0 +1,205 @@
+"""Parent PIN, child mode, and channel allowlists."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from roku_remote.backend.errors import RokuError
+from roku_remote.backend.models import Classification, NowPlaying, ParentalStatus
+from roku_remote.backend.store import config_dir
+
+PIN_ITERATIONS = 120_000
+
+
+@dataclass
+class ParentalSettings:
+    pin_salt: str = ""
+    pin_hash: str = ""
+    child_mode: bool = False
+    educational_only: bool = True
+    allowed_app_ids: list[str] = field(default_factory=list)
+    allow_unknown_app_ids: list[str] = field(default_factory=list)
+
+    @property
+    def pin_set(self) -> bool:
+        return bool(self.pin_salt and self.pin_hash)
+
+
+class ParentalStore:
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or (config_dir() / "parental.json")
+        self.settings = ParentalSettings()
+        self.load()
+
+    def load(self) -> None:
+        self.settings = ParentalSettings()
+        if not self.path.exists():
+            return
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        self.settings = ParentalSettings(
+            pin_salt=str(payload.get("pin_salt") or ""),
+            pin_hash=str(payload.get("pin_hash") or ""),
+            child_mode=bool(payload.get("child_mode")),
+            educational_only=bool(payload.get("educational_only", True)),
+            allowed_app_ids=[str(item) for item in payload.get("allowed_app_ids") or []],
+            allow_unknown_app_ids=[str(item) for item in payload.get("allow_unknown_app_ids") or []],
+        )
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pin_salt": self.settings.pin_salt,
+            "pin_hash": self.settings.pin_hash,
+            "child_mode": self.settings.child_mode,
+            "educational_only": self.settings.educational_only,
+            "allowed_app_ids": list(self.settings.allowed_app_ids),
+            "allow_unknown_app_ids": list(self.settings.allow_unknown_app_ids),
+        }
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+
+class ParentalController:
+    def __init__(self, store: ParentalStore | None = None) -> None:
+        self.store = store or ParentalStore()
+        self.parent_unlocked = False
+        self.last_block_reason = ""
+
+    @property
+    def settings(self) -> ParentalSettings:
+        return self.store.settings
+
+    def status(self) -> ParentalStatus:
+        settings = self.settings
+        return ParentalStatus(
+            pin_set=settings.pin_set,
+            parent_unlocked=self.parent_unlocked,
+            child_mode=settings.child_mode,
+            educational_only=settings.educational_only,
+            allowed_app_ids=tuple(settings.allowed_app_ids),
+            allow_unknown_app_ids=tuple(settings.allow_unknown_app_ids),
+            last_block_reason=self.last_block_reason,
+        )
+
+    def set_pin(self, new_pin: str, current_pin: str | None = None) -> None:
+        _validate_pin(new_pin)
+        if self.settings.pin_set:
+            if not current_pin or not self.verify_pin(current_pin):
+                raise RokuError("The current parent PIN is required to change it.")
+        salt = secrets.token_hex(16)
+        self.settings.pin_salt = salt
+        self.settings.pin_hash = _hash_pin(new_pin, salt)
+        self.parent_unlocked = True
+        self.store.save()
+
+    def verify_pin(self, pin: str) -> bool:
+        if not self.settings.pin_set:
+            return False
+        expected = _hash_pin(pin, self.settings.pin_salt)
+        return hmac.compare_digest(expected, self.settings.pin_hash)
+
+    def unlock(self, pin: str) -> None:
+        if not self.settings.pin_set:
+            raise RokuError("Set a parent PIN before unlocking parental controls.")
+        if not self.verify_pin(pin):
+            raise RokuError("That parent PIN is not correct.")
+        self.parent_unlocked = True
+
+    def lock(self) -> None:
+        self.parent_unlocked = False
+
+    def require_parent(self) -> None:
+        if not self.settings.pin_set:
+            raise RokuError("Set a parent PIN before changing parental controls.")
+        if not self.parent_unlocked:
+            raise RokuError("Unlock parental controls with the parent PIN first.")
+
+    def set_child_mode(self, enabled: bool) -> None:
+        self.require_parent()
+        self.settings.child_mode = enabled
+        self.store.save()
+
+    def set_educational_only(self, enabled: bool) -> None:
+        self.require_parent()
+        self.settings.educational_only = enabled
+        self.store.save()
+
+    def set_allowed_channels(self, app_ids: list[str]) -> None:
+        self.require_parent()
+        self.settings.allowed_app_ids = sorted({item.strip() for item in app_ids if item.strip()})
+        self.store.save()
+
+    def set_allow_unknown(self, app_ids: list[str]) -> None:
+        self.require_parent()
+        self.settings.allow_unknown_app_ids = sorted({item.strip() for item in app_ids if item.strip()})
+        self.store.save()
+
+    def channel_allowed(self, app_id: str) -> bool:
+        if not self.settings.child_mode:
+            return True
+        if not app_id:
+            return True
+        return app_id in self.settings.allowed_app_ids
+
+    def visible_channels(self, channels: list[tuple[str, str]]) -> list[tuple[str, str, bool]]:
+        result = []
+        for app_id, name in channels:
+            allowed = self.channel_allowed(app_id)
+            if self.settings.child_mode and not allowed:
+                continue
+            result.append((app_id, name, allowed))
+        return result
+
+    def evaluate(self, playing: NowPlaying, classification: Classification | None) -> str:
+        """Return a block reason, or empty string if playback may continue."""
+        self.last_block_reason = ""
+        if not self.settings.child_mode:
+            return ""
+        app_id = playing.channel_id
+        on_home = not app_id
+        if on_home:
+            return ""
+        if app_id not in self.settings.allowed_app_ids:
+            self.last_block_reason = (
+                f"{playing.channel_name} is not on the parent-approved channel list."
+            )
+            return self.last_block_reason
+        if not self.settings.educational_only:
+            return ""
+        if not playing.title_known:
+            if app_id in self.settings.allow_unknown_app_ids:
+                return ""
+            self.last_block_reason = (
+                "The program title is unknown, so child mode stopped playback. "
+                "A parent can allow unknown titles for this channel."
+            )
+            return self.last_block_reason
+        if classification is None or classification.unknown or not classification.educational:
+            reason = classification.reason if classification is not None else "The content agent could not confirm this is educational."
+            self.last_block_reason = f"Child mode stopped this program. {reason}"
+            return self.last_block_reason
+        return ""
+
+
+def _validate_pin(pin: str) -> None:
+    if not pin.isdigit() or not 4 <= len(pin) <= 8:
+        raise RokuError("The parent PIN must be 4 to 8 digits.")
+
+
+def _hash_pin(pin: str, salt: str) -> str:
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), PIN_ITERATIONS)
+    return digest.hex()
