@@ -18,6 +18,7 @@ The frontend talks to the backend through the interface in [docs/BACKEND_API.md]
 - Show device status and playback information
 - Show the program title only when Roku, or a registered content source, actually reports one
 - Parent PIN, child mode, and a parent-selected channel list
+- Return a TV to Home when a YouTube video finishes, so the next video does not autoplay. This is on by default and applies to every saved TV
 - A small local content agent that, in child mode, stops programs that are not confirmed educational
 - Layout sized for a small touchscreen as well as a desktop
 - Navigation, playback, volume, mute, power where supported, channel launch, and text input
@@ -43,6 +44,7 @@ In child mode, unknown content is treated conservatively: playback is stopped un
 3. Choose the channels children may use.
 4. Leave **Educational only** on if the agent should stop non-educational programs.
 5. Turn on **Child mode**.
+6. Leave **Return Home when a YouTube video ends** on, or unlock with the PIN to change it.
 
 The default agent is a tiny local bag-of-words model in `src/roku_remote/backend/educational_model.json`. It needs no extra packages and can run on a small Linux computer. Replace it by passing another classifier into `RemoteBackend`, or by setting `ROKU_REMOTE_CLASSIFIER=package.module:ClassName`.
 
@@ -57,6 +59,7 @@ The agent can only judge metadata the backend actually has. If the title is unkn
 - Child mode hides blocked channels in this app. The Roku home screen on the TV still lists every installed channel.
 - Educational classification is only as good as the available title and description.
 - **Control by mobile apps** must be Enabled on the Roku for keypress, launch, and several queries.
+- YouTube finish detection uses `query/active-app` and `query/media-player`. Roku does not report the video title, does not label ads, and YouTube often omits duration. The app treats `finished`, `stop`, and a `close` that follows real playback as the end of a video. Pause, buffering, and seeking are left alone. A seek back to the start after the position has already stalled at the end can look like the next video. If YouTube jumps straight into the next video without an end state or a stalled position, Home may be late or missed. An idle YouTube screen that reports `close` is ignored until a video has actually played. The check runs about every 0.4 seconds while a saved TV is in YouTube, so a short autoplay countdown can still start before Home arrives.
 
 ## Requirements
 
@@ -109,7 +112,7 @@ Connect to a known address:
 2. Open **Devices** to add a found TV, or add one by IP.
 3. See what each saved TV is playing, switch with **Control**, or check several TVs and send Home, Play, Mute, or Power together.
 4. Use **Remote** for playback and **Channels** to launch an allowed channel.
-5. Open **Parent** to set the PIN and child-mode rules. Child mode is enforced on every saved TV.
+5. Open **Parent** to set the PIN and child-mode rules. Child mode is enforced on every saved TV. The YouTube Home setting is on unless a parent turns it off.
 
 Saved devices are stored in `~/.config/roku-remote/devices.json`. Parental settings are stored in `~/.config/roku-remote/parental.json`. The PIN is stored as a salted hash.
 
