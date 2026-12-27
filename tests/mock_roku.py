@@ -84,6 +84,10 @@ class MockRoku:
             {"id": "23353", "name": "PBS Kids", "type": "appl", "version": "1.0"},
         ]
         self.playback_state = "pause"
+        self.position_ms = 1000
+        self.duration_ms: int | None = 5000
+        self.report_duration = True
+        self.is_live = False
         self.program_title = ""
         self.program_description = ""
         self.program_ratings = ""
@@ -289,10 +293,14 @@ class MockRoku:
                 f'<plugin id="{escape(self.active_app_id)}" name="{escape(self.active_app_name)}" '
                 'bandwidth="1000 bps"/>'
             )
+        duration = ""
+        if self.report_duration and self.duration_ms is not None:
+            duration = f"<duration>{int(self.duration_ms)} ms</duration>"
+        live = "true" if self.is_live else "false"
         return (
             f'<player error="false" state="{escape(self.playback_state)}">'
-            f"{plugin}<position>1000 ms</position><duration>5000 ms</duration>"
-            "<is_live>false</is_live></player>"
+            f"{plugin}<position>{int(self.position_ms)} ms</position>{duration}"
+            f"<is_live>{live}</is_live></player>"
         )
 
     def tv_channel_xml(self) -> str:
