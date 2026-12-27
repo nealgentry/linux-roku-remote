@@ -32,6 +32,26 @@ from gi.repository import Gtk, Adw  # noqa: F401
 print(f"Found GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()} and libadwaita.")
 PY
 
+install_youtube_pairing() {
+  if python3 -c "import pyytlounge" >/dev/null 2>&1; then
+    echo "Found pyytlounge for YouTube TV pairing."
+    return 0
+  fi
+  if ! python3 -m pip --version >/dev/null 2>&1; then
+    echo "YouTube TV pairing needs pyytlounge. On Fedora: sudo dnf install python3-pip && python3 -m pip install --user 'pyytlounge>=3.6,<4'"
+    echo "The rest of Roku Remote will still install and run without it."
+    return 0
+  fi
+  if python3 -m pip install --user 'pyytlounge>=3.6,<4'; then
+    echo "Installed pyytlounge for YouTube TV pairing."
+  else
+    echo "Could not install pyytlounge. The rest of Roku Remote will still work."
+    echo "YouTube TV pairing can be added later with: python3 -m pip install --user 'pyytlounge>=3.6,<4'"
+  fi
+}
+
+install_youtube_pairing
+
 mkdir -p "$BINDIR" "$APPDIR" "$DESKTOPDIR" "$ICONDIR"
 rm -rf "$APPDIR/roku_remote"
 cp -a "$ROOT/src/roku_remote" "$APPDIR/roku_remote"
