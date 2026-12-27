@@ -20,6 +20,7 @@ from roku_remote.frontend.worker import run_in_thread
 
 CSS_PATH = Path(__file__).with_name("style.css")
 POLL_MS = 2500
+WATCH_MS = 400
 
 
 class RemoteWindow(Adw.ApplicationWindow):
@@ -43,6 +44,7 @@ class RemoteWindow(Adw.ApplicationWindow):
         self._bind_keys()
         GLib.idle_add(self._startup, initial_address)
         GLib.timeout_add(POLL_MS, self._poll)
+        GLib.timeout_add(WATCH_MS, self._watch_playback)
 
     def _load_css(self) -> None:
         provider = Gtk.CssProvider()
@@ -284,8 +286,16 @@ class RemoteWindow(Adw.ApplicationWindow):
 
         self.child_switch = Gtk.Switch()
         self.edu_switch = Gtk.Switch()
+        self.youtube_switch = Gtk.Switch()
         box.append(self._switch_row("Child mode", self.child_switch, self._toggle_child_mode))
         box.append(self._switch_row("Educational only", self.edu_switch, self._toggle_educational))
+        box.append(
+            self._switch_row(
+                "Return Home when a YouTube video ends",
+                self.youtube_switch,
+                self._toggle_youtube_home,
+            )
+        )
 
         allowed_label = Gtk.Label(label="Channels children may use", xalign=0)
         allowed_label.add_css_class("title-4")
@@ -298,7 +308,8 @@ class RemoteWindow(Adw.ApplicationWindow):
             label=(
                 "Child mode can stop playback from this remote, but a child can still "
                 "use another remote or the TV controls. Unknown titles are treated as "
-                "not confirmed educational."
+                "not confirmed educational. Returning Home after a YouTube video "
+                "is on by default. A parent PIN is required to turn it off."
             ),
             xalign=0,
         )
@@ -392,6 +403,35 @@ class RemoteWindow(Adw.ApplicationWindow):
 
         run_in_thread(work, done, failed)
         return True
+
+    def _watch_playback(self) -> bool:
+        if not self.snapshot.devices:
+            return True
+        if not self.snapshot.parental.youtube_home_on_finish:
+            return True
+        if not self.snapshot.youtube_watch_active and not self._any_youtube_overview():
+            return True
+
+        def work():
+            return self.backend.watch_playback()
+
+        def done(snapshot: RemoteSnapshot) -> None:
+            notice = snapshot.notice
+            self._apply(snapshot, quiet=True)
+            if notice:
+                self._toast(notice)
+
+        run_in_thread(work, done, lambda _exc: None)
+        return True
+
+    def _any_youtube_overview(self) -> bool:
+        for overview in self.snapshot.overviews:
+            name = (overview.now_playing.channel_name or "").strip().lower()
+            plugin = (overview.now_playing.plugin_name or "").strip().lower()
+            if overview.now_playing.channel_id == "837" or name == "youtube" or plugin == "youtube":
+                return True
+        playing = self.snapshot.now_playing
+        return playing.channel_id == "837" or (playing.channel_name or "").strip().lower() == "youtube"
 
     def _on_device_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
         if self._updating_devices:
@@ -560,6 +600,22 @@ class RemoteWindow(Adw.ApplicationWindow):
         except RokuError as exc:
             self._show_error(str(exc))
 
+    def _toggle_youtube_home(self) -> None:
+        if self._updating_parent:
+            return
+        wanted = self.youtube_switch.get_active()
+        if wanted == self.snapshot.parental.youtube_home_on_finish:
+            return
+        if not self.snapshot.parental.parent_unlocked:
+            self.youtube_switch.set_active(self.snapshot.parental.youtube_home_on_finish)
+            self._show_error("Unlock parental controls with the parent PIN first.")
+            return
+        try:
+            self._apply(self.backend.set_youtube_home_on_finish(wanted))
+        except RokuError as exc:
+            self.youtube_switch.set_active(self.snapshot.parental.youtube_home_on_finish)
+            self._show_error(str(exc))
+
     def _toggle_educational(self) -> None:
         if self._updating_parent:
             return
@@ -649,6 +705,9 @@ class RemoteWindow(Adw.ApplicationWindow):
             self.banner.set_revealed(True)
         elif snapshot.connection_state == "reconnecting":
             self.banner.set_title("Reconnecting to the Roku…")
+            self.banner.set_revealed(True)
+        elif snapshot.notice and not quiet:
+            self.banner.set_title(snapshot.notice)
             self.banner.set_revealed(True)
         elif not quiet:
             self.banner.set_revealed(False)
@@ -802,6 +861,7 @@ class RemoteWindow(Adw.ApplicationWindow):
         self._updating_parent = True
         self.child_switch.set_active(parental.child_mode)
         self.edu_switch.set_active(parental.educational_only)
+        self.youtube_switch.set_active(parental.youtube_home_on_finish)
         self._updating_parent = False
         if parental.parent_unlocked:
             self._fill_channel_list(
