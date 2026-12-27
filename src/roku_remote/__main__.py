@@ -1,4 +1,4 @@
-from roku_remote.application import main
+from roku_remote.frontend.application import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
