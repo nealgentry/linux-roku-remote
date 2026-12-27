@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Roku Remote
+GenericName=TV Remote
+Comment=Control a Roku player or Roku TV on the local network
+Exec=roku-remote
+Icon=io.github.rokuremote.RokuRemote
+Terminal=false
+Categories=AudioVideo;TV;RemoteControl;GTK;
+Keywords=Roku;Remote;TV;Streaming;
+StartupNotify=true
+DBusActivatable=false
