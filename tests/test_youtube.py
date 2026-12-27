@@ -70,6 +70,25 @@ class FakeMetadata:
         return "LLparent"
 
 
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class DelayedLounge(FakeLoungeClient):
+    """Real Lounge reports a newly started video after the play command returns."""
+
+    def play_video(self, video_id: str) -> None:
+        self.commands.append(f"play_video:{video_id}")
+        self.pending = video_id
+
+
 class LoungeFinishWatchTests(unittest.TestCase):
     def test_pause_does_not_finish(self) -> None:
         watch = LoungeFinishWatch()
@@ -191,7 +210,7 @@ class YoutubeBackendTests(unittest.TestCase):
         self.assertEqual(self.mock.active_app_id, "")
         self.assertIn("keypress:Home", self.mock.keys)
         self.assertTrue(snapshot.parental.last_block_reason)
-        self.assertIn("unknown", snapshot.parental.last_block_reason.lower())
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
 
     def test_approved_video_can_play_in_child_mode(self) -> None:
         identity = self._youtube_on_tv()
@@ -312,6 +331,10 @@ class YoutubeBackendTests(unittest.TestCase):
             self.backend.play_youtube_video("edu1234567", identity)
         with self.assertRaises(RokuError):
             self.backend.youtube_playlists()
+        with self.assertRaises(RokuError):
+            self.backend.unapprove_youtube_video("edu1234567")
+        with self.assertRaises(RokuError):
+            self.backend.set_youtube_approved_only(False)
 
     def test_parental_settings_from_1_3_are_preserved(self) -> None:
         path = self.root / "parental.json"
@@ -333,7 +356,382 @@ class YoutubeBackendTests(unittest.TestCase):
         self.assertEqual(reloaded.settings.allow_unknown_app_ids, ["837"])
         self.assertFalse(reloaded.settings.youtube_home_on_finish)
         self.assertTrue(reloaded.settings.youtube_disable_autoplay)
+        self.assertTrue(reloaded.settings.youtube_approved_only)
         self.assertEqual(reloaded.settings.approved_video_ids, [])
+
+    def test_educational_youtube_video_still_needs_approval(self) -> None:
+        identity = self._youtube_on_tv()
+        self.backend.pair_youtube_tv(identity, "123456789012")
+        self.lounges[identity].video_id = "edu1234567"
+        self.lounges[identity].state = "playing"
+        self.backend.set_parent_pin("2468")
+        self.backend.set_allowed_channels(["837"])
+        self.backend.set_allow_unknown(["837"])
+        snapshot = self.backend.set_child_mode(True)
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_unpaired_or_disconnected_youtube_fails_closed(self) -> None:
+        identity = self._youtube_on_tv()
+        self.backend.set_parent_pin("2468")
+        self.backend.set_allowed_channels(["837"])
+        self.backend.set_allow_unknown(["837"])
+        snapshot = self.backend.set_child_mode(True)
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+        self.backend.unlock_parent("2468")
+        self.backend.pair_youtube_tv(identity, "123456789012")
+        self.mock.active_app_id = "837"
+        self.mock.active_app_name = "YouTube"
+        self.lounges[identity].video_id = "fun1234567"
+        self.lounges[identity].state = "playing"
+        self.backend.approve_youtube_video("fun1234567")
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.backend.lock_parent()
+        self.lounges[identity].connected = False
+        self.mock.keys.clear()
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+
+    def test_tv_or_next_video_change_is_blocked_until_approved(self) -> None:
+        identity = self._youtube_on_tv()
+        self.backend.pair_youtube_tv(identity, "123456789012")
+        lounge = self.lounges[identity]
+        lounge.video_id = "fun1234567"
+        lounge.state = "playing"
+        self.backend.set_parent_pin("2468")
+        self.backend.set_allowed_channels(["837"])
+        self.backend.approve_youtube_video("fun1234567")
+        self.backend.set_child_mode(True)
+        self.backend.lock_parent()
+        self.assertEqual(self.backend.poll().now_playing.extra.get("video_id"), "fun1234567")
+        lounge.video_id = "edu1234567"
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_child_can_start_an_approved_video_and_revoke_stops_it(self) -> None:
+        identity = self._youtube_on_tv()
+        self.backend.pair_youtube_tv(identity, "123456789012")
+        self.backend.set_parent_pin("1357")
+        self.backend.set_allowed_channels(["837"])
+        self.backend.approve_youtube_video("edu1234567")
+        self.backend.set_child_mode(True)
+        self.backend.lock_parent()
+        listed = self.backend.approved_youtube_videos()
+        self.assertEqual(listed[0].video_id, "edu1234567")
+        self.assertEqual(listed[0].title, "Nature science documentary")
+        self.mock.active_app_id = "837"
+        self.mock.active_app_name = "YouTube"
+        played = self.backend.play_youtube_video("edu1234567", identity)
+        self.assertIn("play_video:edu1234567", self.lounges[identity].commands)
+        self.assertEqual(played.now_playing.extra.get("video_id"), "edu1234567")
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.backend.unlock_parent("1357")
+        self.backend.unapprove_youtube_video("edu1234567")
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+
+    def test_adult_use_stays_unrestricted_and_finish_still_returns_home(self) -> None:
+        identity = self._youtube_on_tv()
+        self.backend.pair_youtube_tv(identity, "123456789012")
+        lounge = self.lounges[identity]
+        lounge.video_id = "fun1234567"
+        lounge.state = "playing"
+        lounge.position_s = 20
+        lounge.duration_s = 60
+        snapshot = self.backend.refresh()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertEqual(snapshot.now_playing.title, "Prank gameplay reaction vlog")
+        self.assertFalse(snapshot.parental.child_mode)
+        self.backend.watch_playback()
+        lounge.state = "stopped"
+        finished = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("Home", finished.notice)
+
+    def test_existing_approvals_survive_upgrade(self) -> None:
+        path = self.root / "parental.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "child_mode": False,
+                    "allowed_app_ids": ["837"],
+                    "youtube_approved_only": False,
+                    "approved_video_ids": ["edu1234567"],
+                    "youtube_home_on_finish": True,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        reloaded = ParentalStore(path)
+        self.assertEqual(reloaded.settings.approved_video_ids, ["edu1234567"])
+        self.assertTrue(reloaded.settings.youtube_approved_only)
+        self.assertEqual(reloaded.settings.allowed_app_ids, ["837"])
+        again = ParentalStore(path)
+        again.settings.youtube_approved_only = False
+        again.settings.youtube_policy_version = 2
+        again.save()
+        kept = ParentalStore(path)
+        self.assertFalse(kept.settings.youtube_approved_only)
+        self.assertEqual(kept.settings.approved_video_ids, ["edu1234567"])
+
+    def _child_ready(self, lounge_cls=FakeLoungeClient) -> str:
+        identity = self._youtube_on_tv()
+
+        def factory(device_id: str):
+            if device_id not in self.lounges:
+                self.lounges[device_id] = lounge_cls()
+            return self.lounges[device_id]
+
+        self.youtube.lounge_factory = factory
+        self.backend.pair_youtube_tv(identity, "123456789012")
+        self.backend.set_parent_pin("1357")
+        self.backend.set_allowed_channels(["837"])
+        self.backend.approve_youtube_video("edu1234567")
+        self.backend.set_child_mode(True)
+        self.backend.lock_parent()
+        return identity
+
+    def test_delayed_video_id_does_not_stop_an_approved_start(self) -> None:
+        identity = self._child_ready(DelayedLounge)
+        lounge = self.lounges[identity]
+        lounge.video_id = ""
+        lounge.state = "stopped"
+        self.mock.keys.clear()
+        played = self.backend.play_youtube_video("edu1234567", identity)
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertNotIn("keypress:Home", self.mock.keys)
+        self.assertFalse(played.parental.last_block_reason)
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertFalse(snapshot.parental.last_block_reason)
+
+    def test_delayed_start_still_stops_a_known_unapproved_video(self) -> None:
+        identity = self._child_ready(DelayedLounge)
+        lounge = self.lounges[identity]
+        lounge.video_id = ""
+        lounge.state = "stopped"
+        self.backend.play_youtube_video("edu1234567", identity)
+        self.assertEqual(self.mock.active_app_id, "837")
+        lounge.video_id = "fun1234567"
+        lounge.state = "playing"
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_loading_without_a_video_id_is_bounded(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = ""
+        lounge.state = "playing"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.youtube._load_deadlines[identity] = 0
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_ad_reported_under_its_own_id_keeps_an_approved_video(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        self.backend.poll()
+        self.assertEqual(self.mock.active_app_id, "837")
+        lounge.content_video_id = "edu1234567"
+        lounge.ad_video_id = "adAdAdAdAd1"
+        lounge.video_id = "adAdAdAdAd1"
+        lounge.ad_active = True
+        lounge.state = "playing"
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertNotIn("keypress:Home", self.mock.keys)
+        self.assertFalse(snapshot.parental.last_block_reason)
+        lounge.ad_active = False
+        lounge.ad_video_id = ""
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        resumed = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertFalse(resumed.parental.last_block_reason)
+
+    def test_unflagged_id_change_after_an_approved_video_stops_promptly(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        self.backend.poll()
+        lounge.video_id = "fun1234567"
+        lounge.state = "playing"
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_youtube_menu_does_not_return_home_before_playback(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = ""
+        lounge.state = "stopped"
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertNotIn("keypress:Home", self.mock.keys)
+        self.assertFalse(snapshot.parental.last_block_reason)
+
+    def _use_clock(self) -> "FakeClock":
+        clock = FakeClock()
+        self.youtube.clock = clock
+        return clock
+
+    def test_approved_start_survives_a_stale_unapproved_id_from_home(self) -> None:
+        identity = self._child_ready(DelayedLounge)
+        lounge = self.lounges[identity]
+        lounge.video_id = "fun1234567"
+        lounge.state = "playing"
+        self.mock.active_app_id = "837"
+        self.mock.active_app_name = "YouTube"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.mock.keys.clear()
+        played = self.backend.play_youtube_video("edu1234567", identity)
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertNotIn("keypress:Home", self.mock.keys)
+        self.assertFalse(played.parental.last_block_reason)
+        self.assertEqual(lounge.video_id, "fun1234567")
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertFalse(snapshot.parental.last_block_reason)
+
+    def test_pause_does_not_reset_an_unidentified_load_deadline(self) -> None:
+        clock = self._use_clock()
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = ""
+        lounge.state = "playing"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        lounge.state = "paused"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        lounge.state = ""
+        self.backend.watch_playback()
+        clock.advance(8.1)
+        lounge.state = "playing"
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_repeated_play_does_not_extend_the_start_deadline(self) -> None:
+        clock = self._use_clock()
+        identity = self._child_ready(DelayedLounge)
+        lounge = self.lounges[identity]
+        lounge.video_id = ""
+        lounge.state = "stopped"
+        self.backend.play_youtube_video("edu1234567", identity)
+        first = self.youtube._pending_starts[identity].deadline
+        clock.advance(3)
+        self.backend.play_youtube_video("edu1234567", identity)
+        self.assertEqual(self.youtube._pending_starts[identity].deadline, first)
+        clock.advance(5.1)
+        lounge.state = "playing"
+        self.mock.keys.clear()
+        self.backend.play_youtube_video("edu1234567", identity)
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_successive_unapproved_ids_do_not_start_new_grace_periods(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        self.backend.poll()
+        lounge.video_id = "fun1234567"
+        self.mock.keys.clear()
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.mock.active_app_id = "837"
+        self.mock.active_app_name = "YouTube"
+        lounge.video_id = "other999999"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+
+    def test_ad_without_a_content_id_is_bounded(self) -> None:
+        clock = self._use_clock()
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        self.backend.poll()
+        lounge.video_id = "adAdAdAdAd1"
+        lounge.content_video_id = ""
+        lounge.ad_video_id = "adAdAdAdAd1"
+        lounge.ad_active = True
+        lounge.state = "advertisement"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        clock.advance(8.1)
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
+
+    def test_ad_flag_after_its_video_id_restores_an_approved_video(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = "edu1234567"
+        lounge.state = "playing"
+        self.backend.poll()
+        lounge.video_id = "adAdAdAdAd1"
+        lounge.state = "playing"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        lounge.content_video_id = "edu1234567"
+        lounge.ad_video_id = "adAdAdAdAd1"
+        lounge.ad_active = True
+        lounge.state = "advertisement"
+        self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        lounge.ad_active = False
+        lounge.ad_video_id = ""
+        lounge.video_id = "edu1234567"
+        lounge.content_video_id = "edu1234567"
+        lounge.state = "playing"
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "837")
+        self.assertFalse(snapshot.parental.last_block_reason)
+
+    def test_unapproved_video_without_a_prior_approved_video_stops_immediately(self) -> None:
+        identity = self._child_ready()
+        lounge = self.lounges[identity]
+        lounge.video_id = "fun1234567"
+        lounge.state = "playing"
+        self.mock.keys.clear()
+        snapshot = self.backend.watch_playback()
+        self.assertEqual(self.mock.active_app_id, "")
+        self.assertIn("keypress:Home", self.mock.keys)
+        self.assertIn("approved", snapshot.parental.last_block_reason.lower())
 
 
 class YoutubeMissingDependencyTests(unittest.TestCase):
