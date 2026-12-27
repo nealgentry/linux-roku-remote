@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+if [[ -d "$ROOT/src/roku_remote" ]]; then
+  export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+elif [[ -d "$ROOT/share/roku-remote/roku_remote" ]]; then
+  export PYTHONPATH="$ROOT/share/roku-remote${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+exec python3 -m roku_remote "$@"
