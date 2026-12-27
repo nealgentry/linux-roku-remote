@@ -18,6 +18,9 @@ Every mutating call returns a `RemoteSnapshot`:
 - `connection_state`: `connected`, `disconnected`, or `reconnecting`
 - `last_error`: user-facing error, if any
 - `scan_message`: result of the last local search
+- `notice`: short status text, such as a TV returned to Home after YouTube ended
+- `youtube_watch_active`: true when a saved TV is in YouTube and should be checked quickly
+- `parental.youtube_home_on_finish`: whether finished YouTube videos return the TV to Home
 
 `now_playing.title` is `None` and `title_known` is false when Roku did not report a program title. Frontends must display that as unknown. They must not invent a title.
 
@@ -31,6 +34,7 @@ Every mutating call returns a `RemoteSnapshot`:
 | `select_device(identity)` | Switch TVs |
 | `forget_device(identity)` | Remove a saved TV |
 | `refresh()` / `poll()` | Heartbeat, now-playing for every saved TV, child-mode checks |
+| `watch_playback()` | Fast check of every saved TV for a finished YouTube video |
 | `send_key(key)` | ECP keypress on the selected TV |
 | `send_key_to_devices(identities, key)` | Send one key to several saved TVs |
 | `send_text(text)` | Type into the Roku keyboard |
@@ -47,6 +51,7 @@ Every mutating call returns a `RemoteSnapshot`:
 | `set_educational_only(enabled)` | Require educational classification |
 | `set_allowed_channels(app_ids)` | Parent-approved channels |
 | `set_allow_unknown(app_ids)` | Channels that may play when the title is unknown |
+| `set_youtube_home_on_finish(enabled)` | Parent setting: return Home when a YouTube video ends |
 | `register_content_source(source)` | Add another title source |
 
 Search does not erase saved devices or parental settings. A saved TV that answers at a new local address is updated in place. New devices stay in `found_devices` until the frontend adds them.
@@ -54,6 +59,10 @@ Search does not erase saved devices or parental settings. A saved TV that answer
 Discovery sends SSDP on the local interfaces, then checks TCP 8060 on the private or link-local networks this computer is attached to. Public addresses are not scanned. Large attached prefixes are narrowed to the local `/24`.
 
 Child mode is enforced on every saved TV during `poll()`, including after a group command.
+
+`youtube_home_on_finish` defaults to on, including when an older `parental.json` does not contain the key. Changing it requires the parent PIN. `watch_playback()` checks each saved TV on its own and sends Home only to the TV whose YouTube video finished.
+
+Roku `query/media-player` can report `play`, `pause`, `buffer`, `stop`, and `finished`. It does not label ads, and YouTube often omits duration. One Insignia Roku TV on Roku OS 16.0.4 reported `state="close"` with plugin YouTube and position 9400 ms while YouTube was open and apparently idle. The guard ignores that idle `close` until it has seen playback. It does not treat pause, buffer, or an ordinary seek as the end of a video.
 
 ## Content sources
 
