@@ -24,6 +24,31 @@ class DeviceSummary:
 
 
 @dataclass(frozen=True)
+class FoundDeviceSummary:
+    """A Roku seen on the local network that is not yet saved."""
+
+    host: str
+    port: int
+    name: str
+    serial: str = ""
+    model_name: str = ""
+    source: str = ""
+    already_saved: bool = False
+
+    @property
+    def address(self) -> str:
+        return f"{self.host}:{self.port}"
+
+    @property
+    def identity(self) -> str:
+        return self.serial or self.address
+
+    def label(self) -> str:
+        title = self.name or self.model_name or self.host
+        return f"{title} ({self.host})"
+
+
+@dataclass(frozen=True)
 class ChannelInfo:
     app_id: str
     name: str
@@ -106,6 +131,32 @@ class ParentalStatus:
 
 
 @dataclass(frozen=True)
+class DeviceOverview:
+    """Saved TV plus what the backend can honestly say it is playing."""
+
+    identity: str
+    name: str
+    host: str
+    port: int
+    model_name: str = ""
+    connected: bool = False
+    selected: bool = False
+    power_mode: str = ""
+    now_playing: NowPlaying = field(default_factory=NowPlaying)
+    classification: Classification | None = None
+    last_error: str = ""
+    last_block_reason: str = ""
+
+    @property
+    def address(self) -> str:
+        return f"{self.host}:{self.port}"
+
+    def label(self) -> str:
+        title = self.name or self.model_name or self.host
+        return f"{title} ({self.host})"
+
+
+@dataclass(frozen=True)
 class RemoteSnapshot:
     devices: tuple[DeviceSummary, ...] = ()
     selected_identity: str = ""
@@ -117,3 +168,6 @@ class RemoteSnapshot:
     connection_state: str = "disconnected"
     last_error: str = ""
     reconnecting: bool = False
+    found_devices: tuple[FoundDeviceSummary, ...] = ()
+    overviews: tuple[DeviceOverview, ...] = ()
+    scan_message: str = ""

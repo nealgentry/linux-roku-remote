@@ -164,9 +164,8 @@ class ParentalController:
             result.append((app_id, name, allowed))
         return result
 
-    def evaluate(self, playing: NowPlaying, classification: Classification | None) -> str:
-        """Return a block reason, or empty string if playback may continue."""
-        self.last_block_reason = ""
+    def block_reason(self, playing: NowPlaying, classification: Classification | None) -> str:
+        """Return a block reason without changing the selected-TV status."""
         if not self.settings.child_mode:
             return ""
         app_id = playing.channel_id
@@ -174,25 +173,29 @@ class ParentalController:
         if on_home:
             return ""
         if app_id not in self.settings.allowed_app_ids:
-            self.last_block_reason = (
-                f"{playing.channel_name} is not on the parent-approved channel list."
-            )
-            return self.last_block_reason
+            return f"{playing.channel_name} is not on the parent-approved channel list."
         if not self.settings.educational_only:
             return ""
         if not playing.title_known:
             if app_id in self.settings.allow_unknown_app_ids:
                 return ""
-            self.last_block_reason = (
+            return (
                 "The program title is unknown, so child mode stopped playback. "
                 "A parent can allow unknown titles for this channel."
             )
-            return self.last_block_reason
         if classification is None or classification.unknown or not classification.educational:
-            reason = classification.reason if classification is not None else "The content agent could not confirm this is educational."
-            self.last_block_reason = f"Child mode stopped this program. {reason}"
-            return self.last_block_reason
+            reason = (
+                classification.reason
+                if classification is not None
+                else "The content agent could not confirm this is educational."
+            )
+            return f"Child mode stopped this program. {reason}"
         return ""
+
+    def evaluate(self, playing: NowPlaying, classification: Classification | None) -> str:
+        """Return a block reason, or empty string if playback may continue."""
+        self.last_block_reason = self.block_reason(playing, classification)
+        return self.last_block_reason
 
 
 def _validate_pin(pin: str) -> None:

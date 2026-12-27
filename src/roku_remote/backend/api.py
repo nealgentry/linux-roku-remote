@@ -6,23 +6,26 @@ classifier directly. It calls RemoteBackend and renders RemoteSnapshot.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from roku_remote.backend.agent import ContentClassifier, load_classifier
 from roku_remote.backend.content_sources import ContentInfoSource, ContentSourceRegistry
-from roku_remote.backend.ecp import filter_channels
+from roku_remote.backend.ecp import RokuClient, filter_channels
 from roku_remote.backend.errors import RokuError
 from roku_remote.backend.models import (
     ChannelInfo,
+    DeviceOverview,
     DeviceStatus,
     DeviceSummary,
+    FoundDeviceSummary,
     NowPlaying,
     RemoteSnapshot,
 )
 from roku_remote.backend.now_playing import collect_now_playing
 from roku_remote.backend.parental import ParentalController, ParentalStore
 from roku_remote.backend.session import DeviceSession
-from roku_remote.backend.store import DeviceStore
+from roku_remote.backend.store import DeviceStore, SavedDevice
 
 
 class RemoteBackend:
@@ -38,8 +41,17 @@ class RemoteBackend:
         parental_store: ParentalStore | None = None,
         classifier: ContentClassifier | None = None,
         timeout: float = 4.0,
+        scan_targets: list[tuple[str, int]] | None = None,
+        enable_ssdp: bool = True,
+        enable_subnet_scan: bool = True,
     ) -> None:
-        self.session = DeviceSession(store=device_store, timeout=timeout)
+        self.session = DeviceSession(
+            store=device_store,
+            timeout=timeout,
+            scan_targets=scan_targets,
+            enable_ssdp=enable_ssdp,
+            enable_subnet_scan=enable_subnet_scan,
+        )
         self.parental = ParentalController(parental_store)
         self.classifier = classifier or load_classifier()
         self.content_sources = ContentSourceRegistry()
@@ -48,8 +60,10 @@ class RemoteBackend:
         self._classification = None
         self._last_error = ""
         self._enforce_cooldown_until = 0.0
+        self._device_cooldowns: dict[str, float] = {}
         self._volume: int | None = None
         self._muted: bool | None = None
+        self._overviews: dict[str, DeviceOverview] = {}
 
     def register_content_source(self, source: ContentInfoSource) -> None:
         """Add an extra source of program titles. Sources must not invent titles."""
@@ -67,7 +81,8 @@ class RemoteBackend:
                     self.session.connected
                     and self.session.info is not None
                     and self.session.info.identity == device.identity
-                ),
+                )
+                or bool(self._overviews.get(device.identity) and self._overviews[device.identity].connected),
             )
             for device in self.session.store.devices
         )
@@ -104,6 +119,20 @@ class RemoteBackend:
             selected = info.identity
         elif self.session.store.last_identity:
             selected = self.session.store.last_identity
+        found = tuple(
+            FoundDeviceSummary(
+                host=item.host,
+                port=item.port,
+                name=item.name,
+                serial=item.serial,
+                model_name=item.model_name,
+                source=item.source,
+                already_saved=self._found_is_saved(item.serial, item.host, item.port),
+            )
+            for item in self.session.last_found
+            if not self._found_is_saved(item.serial, item.host, item.port)
+        )
+        overviews = tuple(self._overview_for(device, selected) for device in self.session.store.devices)
         return RemoteSnapshot(
             devices=devices,
             selected_identity=selected,
@@ -115,22 +144,48 @@ class RemoteBackend:
             connection_state=connection_state,
             last_error=self._last_error or self.session.last_error,
             reconnecting=self.session.reconnecting,
+            found_devices=found,
+            overviews=overviews,
+            scan_message=self.session.last_scan_message,
         )
 
     def scan(self) -> RemoteSnapshot:
+        """Search the local network for Rokus that can be added."""
         try:
-            found = self.session.scan_and_remember()
-            if found and not self.session.connected:
-                target = self.session.store.last_device() or found[0]
-                self.select_device(target.identity)
-            self._last_error = ""
+            self.session.search()
+            if self.session.store.devices and not self.session.connected:
+                target = self.session.store.last_device()
+                if target is not None:
+                    try:
+                        self.select_device(target.identity)
+                    except RokuError as exc:
+                        self._last_error = str(exc)
         except RokuError as exc:
             self._last_error = str(exc)
-        return self.refresh()
+        snapshot = self.refresh()
+        self._refresh_other_overviews()
+        return self.snapshot()
 
     def add_device(self, address: str) -> RemoteSnapshot:
         self.session.add_manual(address)
+        self._refresh_scan_message()
         return self.refresh()
+
+    def _refresh_scan_message(self) -> None:
+        unsaved = [
+            item
+            for item in self.session.last_found
+            if not self._found_is_saved(item.serial, item.host, item.port)
+        ]
+        if unsaved:
+            noun = "device" if len(unsaved) == 1 else "devices"
+            self.session.last_scan_message = f"Found {len(unsaved)} Roku {noun} to add."
+        elif self.session.last_found:
+            self.session.last_scan_message = "Saved Rokus are up to date. No new devices to add."
+
+    def add_found_device(self, address: str) -> RemoteSnapshot:
+        """Save and connect to a device returned by the last local search."""
+        return self.add_device(address)
 
     def select_device(self, identity: str) -> RemoteSnapshot:
         self.session.select(identity)
@@ -138,6 +193,8 @@ class RemoteBackend:
 
     def forget_device(self, identity: str) -> RemoteSnapshot:
         self.session.forget(identity)
+        self._overviews.pop(identity, None)
+        self._refresh_scan_message()
         remaining = self.session.store.last_device()
         if remaining is not None:
             try:
@@ -148,9 +205,11 @@ class RemoteBackend:
 
     def refresh(self) -> RemoteSnapshot:
         if not self.session.ensure():
+            self._refresh_other_overviews()
             return self.snapshot()
         client = self.session.client
         if client is None:
+            self._refresh_other_overviews()
             return self.snapshot()
         try:
             apps = client.query_apps()
@@ -166,6 +225,22 @@ class RemoteBackend:
         if blocked:
             self._last_error = blocked
         self._enforce_child_mode()
+        if self.session.info is not None:
+            self._overviews[self.session.info.identity] = DeviceOverview(
+                identity=self.session.info.identity,
+                name=self.session.info.name,
+                host=self.session.info.host,
+                port=self.session.info.port,
+                model_name=self.session.info.model_name,
+                connected=self.session.connected,
+                selected=True,
+                power_mode=self.session.info.power_mode,
+                now_playing=self._now_playing,
+                classification=self._classification,
+                last_error=self._last_error,
+                last_block_reason=self.parental.last_block_reason,
+            )
+        self._refresh_other_overviews()
         return self.snapshot()
 
     def poll(self) -> RemoteSnapshot:
@@ -196,6 +271,63 @@ class RemoteBackend:
         reason = snapshot.parental.last_block_reason
         if reason:
             raise RokuError(reason)
+        return snapshot
+
+    def send_key_to_devices(self, identities: list[str], key: str) -> RemoteSnapshot:
+        """Send one control key to several saved TVs. Parental rules still apply."""
+        targets = self._require_identities(identities)
+        errors: list[str] = []
+        for identity in targets:
+            try:
+                client, device = self._client_for_identity(identity)
+                client.keypress(key)
+                self._inspect_and_enforce(device, client)
+            except RokuError as exc:
+                errors.append(f"{identity}: {exc}")
+        snapshot = self.refresh()
+        if errors:
+            self._last_error = "Some TVs did not accept the command. " + " ".join(errors)
+            return self.snapshot()
+        return snapshot
+
+    def launch_channel_on_devices(self, identities: list[str], app_id: str) -> RemoteSnapshot:
+        if not self.parental.channel_allowed(app_id):
+            raise RokuError("That channel is blocked by parental controls.")
+        targets = self._require_identities(identities)
+        errors: list[str] = []
+        blocked: list[str] = []
+        for identity in targets:
+            try:
+                client, device = self._client_for_identity(identity)
+                client.launch(app_id)
+                reason = self._inspect_and_enforce(device, client)
+                if reason:
+                    blocked.append(f"{device.name or identity}: {reason}")
+            except RokuError as exc:
+                errors.append(f"{identity}: {exc}")
+        snapshot = self.refresh()
+        if blocked:
+            raise RokuError(blocked[0])
+        if errors:
+            self._last_error = "Some TVs did not launch the channel. " + " ".join(errors)
+            return self.snapshot()
+        return snapshot
+
+    def power_toggle_devices(self, identities: list[str]) -> RemoteSnapshot:
+        targets = self._require_identities(identities)
+        errors: list[str] = []
+        for identity in targets:
+            try:
+                client, device = self._client_for_identity(identity)
+                info = client.query_device_info()
+                client.power_toggle(info)
+                self._inspect_and_enforce(device, client)
+            except RokuError as exc:
+                errors.append(f"{identity}: {exc}")
+        snapshot = self.refresh()
+        if errors:
+            self._last_error = "Some TVs did not accept power. " + " ".join(errors)
+            return self.snapshot()
         return snapshot
 
     def channel_icon(self, app_id: str) -> tuple[bytes, str]:
@@ -265,27 +397,165 @@ class RemoteBackend:
             raise RokuError(self.session.last_error or "Connect to a Roku first.")
         return self.session.client
 
-    def _enforce_child_mode(self) -> None:
-        import time
+    def _require_identities(self, identities: list[str]) -> list[str]:
+        cleaned = []
+        seen: set[str] = set()
+        for identity in identities:
+            text = identity.strip()
+            if not text or text in seen:
+                continue
+            if self.session.store.find(text) is None:
+                raise RokuError("One of the selected TVs is not in the saved device list.")
+            seen.add(text)
+            cleaned.append(text)
+        if not cleaned:
+            raise RokuError("Select at least one TV.")
+        return cleaned
 
-        reason = self.parental.last_block_reason or self.parental.evaluate(
+    def _client_for_identity(self, identity: str) -> tuple[RokuClient, SavedDevice]:
+        if (
+            self.session.connected
+            and self.session.client is not None
+            and self.session.info is not None
+            and self.session.info.identity == identity
+        ):
+            device = self.session.store.find(identity)
+            if device is None:
+                raise RokuError("That Roku is not in the saved device list.")
+            return self.session.client, device
+        return self.session.client_for(identity, timeout=min(self.session.timeout, 2.0))
+
+    def _found_is_saved(self, serial: str, host: str, port: int) -> bool:
+        if serial and self.session.store.find(serial) is not None:
+            return True
+        return self.session.store.find_address(host, port) is not None
+
+    def _overview_for(self, device: SavedDevice, selected: str) -> DeviceOverview:
+        cached = self._overviews.get(device.identity)
+        if cached is not None:
+            return DeviceOverview(
+                identity=device.identity,
+                name=device.name or cached.name,
+                host=device.host,
+                port=device.port,
+                model_name=device.model_name or cached.model_name,
+                connected=cached.connected,
+                selected=device.identity == selected,
+                power_mode=cached.power_mode,
+                now_playing=cached.now_playing,
+                classification=cached.classification,
+                last_error=cached.last_error,
+                last_block_reason=cached.last_block_reason,
+            )
+        return DeviceOverview(
+            identity=device.identity,
+            name=device.name,
+            host=device.host,
+            port=device.port,
+            model_name=device.model_name,
+            connected=False,
+            selected=device.identity == selected,
+        )
+
+    def _refresh_other_overviews(self) -> None:
+        selected = self.session.info.identity if self.session.info is not None else ""
+        for device in list(self.session.store.devices):
+            if device.identity == selected and self.session.connected:
+                continue
+            self._overviews[device.identity] = self._poll_saved_device(device)
+
+    def _poll_saved_device(self, device: SavedDevice) -> DeviceOverview:
+        try:
+            client, current = self.session.client_for(device.identity, timeout=min(self.session.timeout, 1.5))
+            info = client.query_device_info()
+            playing = collect_now_playing(client, self.content_sources)
+            classification = self.classifier.classify(playing)
+            reason = self.parental.block_reason(playing, classification)
+            last_error = reason
+            if reason:
+                self._enforce_on_client(current.identity, client, reason)
+                playing = collect_now_playing(client, self.content_sources)
+                classification = self.classifier.classify(playing)
+            return DeviceOverview(
+                identity=info.identity,
+                name=info.name,
+                host=info.host,
+                port=info.port,
+                model_name=info.model_name,
+                connected=True,
+                selected=False,
+                power_mode=info.power_mode,
+                now_playing=playing,
+                classification=classification,
+                last_error=last_error,
+                last_block_reason=reason,
+            )
+        except RokuError as exc:
+            return DeviceOverview(
+                identity=device.identity,
+                name=device.name,
+                host=device.host,
+                port=device.port,
+                model_name=device.model_name,
+                connected=False,
+                selected=False,
+                last_error=str(exc),
+            )
+
+    def _inspect_and_enforce(self, device: SavedDevice, client: RokuClient) -> str:
+        playing = collect_now_playing(client, self.content_sources)
+        classification = self.classifier.classify(playing)
+        reason = self.parental.block_reason(playing, classification)
+        if reason:
+            self._enforce_on_client(device.identity, client, reason)
+        self._overviews[device.identity] = DeviceOverview(
+            identity=device.identity,
+            name=device.name,
+            host=device.host,
+            port=device.port,
+            model_name=device.model_name,
+            connected=True,
+            selected=self.session.info is not None and self.session.info.identity == device.identity,
+            now_playing=playing,
+            classification=classification,
+            last_error=reason,
+            last_block_reason=reason,
+        )
+        return reason
+
+    def _enforce_child_mode(self) -> None:
+        reason = self.parental.last_block_reason or self.parental.block_reason(
             self._now_playing, self._classification
         )
         if not reason:
             return
         self._last_error = reason
-        if time.monotonic() < self._enforce_cooldown_until:
+        # A recent Home does not excuse blocked playback that is still on screen.
+        if time.monotonic() < self._enforce_cooldown_until and not self._now_playing.channel_id:
             return
         client = self.session.client
         if client is None:
             return
         try:
             client.keypress("Home")
-            self._enforce_cooldown_until = time.monotonic() + 2.0
+            self._enforce_cooldown_until = time.monotonic() + 0.4
+            if self.session.info is not None:
+                self._device_cooldowns[self.session.info.identity] = self._enforce_cooldown_until
             self._now_playing = collect_now_playing(client, self.content_sources)
             self._classification = self.classifier.classify(self._now_playing)
         except RokuError as exc:
             self._last_error = f"{reason} ({exc})"
+
+    def _enforce_on_client(self, identity: str, client: RokuClient, reason: str) -> None:
+        now = time.monotonic()
+        playing = collect_now_playing(client, self.content_sources)
+        if now < self._device_cooldowns.get(identity, 0.0) and not playing.channel_id:
+            return
+        try:
+            client.keypress("Home")
+            self._device_cooldowns[identity] = now + 0.4
+        except RokuError:
+            return
 
 
 def default_backend(config_root: Path | None = None) -> RemoteBackend:
