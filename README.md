@@ -12,7 +12,9 @@ The frontend talks to the backend through the interface in [docs/BACKEND_API.md]
 ## Features
 
 - Control Roku TVs over the home Wi-Fi network
-- Discover devices, add one by IP, switch between several TVs, and reconnect if a TV drops off the network
+- Search this local network for Rokus that can be added, including TVs that answer on port 8060 when SSDP discovery is silent
+- Keep saved TVs, show what each one is playing, switch between them, and optionally send one command to several selected TVs
+- Add a TV by IP, and reconnect if a TV drops off the network
 - Show device status and playback information
 - Show the program title only when Roku, or a registered content source, actually reports one
 - Parent PIN, child mode, and a parent-selected channel list
@@ -48,7 +50,9 @@ The agent can only judge metadata the backend actually has. If the title is unkn
 
 ## Limitations
 
-- The remote and the TV must be on the same local network. This first version does not control a Roku over the internet.
+- The remote and the TV must be on the same local network. This app does not control a Roku over the internet.
+- Search stays on networks this computer is attached to. It does not scan the public internet. If a home network uses a prefix larger than `/22`, search checks the local `/24` around this computer, plus any already saved addresses.
+- Some routers drop SSDP multicast even when the TV answers on port 8060. Search then falls back to a local address check. Guest networks, client isolation, or a TV on another VLAN can still hide a device.
 - A child can still use the original Roku remote, the TV buttons, or the official Roku phone app. This software can send Home when it sees blocked content, but it cannot lock the TV hardware.
 - Child mode hides blocked channels in this app. The Roku home screen on the TV still lists every installed channel.
 - Educational classification is only as good as the available title and description.
@@ -61,7 +65,7 @@ The agent can only judge metadata the backend actually has. If the title is unkn
 - libadwaita 1.4 or newer
 - PyGObject
 
-ECP uses TCP port 8060. Discovery uses SSDP multicast on UDP port 1900.
+ECP uses TCP port 8060. Discovery uses SSDP multicast on UDP port 1900, then a local-only check of port 8060 when needed.
 
 ## Install on Fedora
 
@@ -101,11 +105,11 @@ Connect to a known address:
 
 ## Use the remote
 
-1. Start **Roku Remote**.
-2. Scan, or add a TV by IP.
-3. Switch TVs from the header menu.
+1. Start **Roku Remote**. It searches this local network for Rokus that can be added.
+2. Open **Devices** to add a found TV, or add one by IP.
+3. See what each saved TV is playing, switch with **Control**, or check several TVs and send Home, Play, Mute, or Power together.
 4. Use **Remote** for playback and **Channels** to launch an allowed channel.
-5. Open **Parent** to set the PIN and child-mode rules.
+5. Open **Parent** to set the PIN and child-mode rules. Child mode is enforced on every saved TV.
 
 Saved devices are stored in `~/.config/roku-remote/devices.json`. Parental settings are stored in `~/.config/roku-remote/parental.json`. The PIN is stored as a salted hash.
 

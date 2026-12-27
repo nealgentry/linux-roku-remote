@@ -10,7 +10,7 @@ test:
 	PYTHONPATH=src:. $(PYTHON) -m unittest discover -s tests -v
 
 test-backend:
-	PYTHONPATH=src:. $(PYTHON) -m unittest tests.test_ecp tests.test_backend -v
+	PYTHONPATH=src:. $(PYTHON) -m unittest tests.test_ecp tests.test_backend tests.test_discovery -v
 
 test-frontend:
 	PYTHONPATH=src:. $(PYTHON) -m unittest tests.test_gui tests.test_backend.FrontendContractTests -v
