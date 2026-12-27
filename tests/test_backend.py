@@ -96,6 +96,9 @@ class BackendSessionTests(unittest.TestCase):
             device_store=DeviceStore(root / "devices.json"),
             parental_store=ParentalStore(root / "parental.json"),
             timeout=1.5,
+            scan_targets=[],
+            enable_ssdp=False,
+            enable_subnet_scan=False,
         )
 
     def tearDown(self) -> None:
@@ -124,6 +127,122 @@ class BackendSessionTests(unittest.TestCase):
             self.assertEqual(switched.status.name, "Living Room")
         finally:
             other.stop()
+
+    def test_search_lists_unsaved_tvs_without_forgetting_saved_ones(self) -> None:
+        other = MockRoku(name="Bedroom", serial="MOCKSERIAL002").start()
+        try:
+            self.backend.session.scan_targets = [
+                ("127.0.0.1", self.mock.port),
+                ("127.0.0.1", other.port),
+            ]
+            self.backend.session.enable_ssdp = False
+            saved = self.backend.add_device(self.mock.address)
+            self.assertEqual(len(saved.devices), 1)
+            snapshot = self.backend.scan()
+            self.assertEqual(len(snapshot.devices), 1)
+            self.assertEqual(snapshot.devices[0].name, "Living Room")
+            found_names = {item.name for item in snapshot.found_devices}
+            self.assertEqual(found_names, {"Bedroom"})
+            added = self.backend.add_found_device(other.address)
+            self.assertEqual(len(added.devices), 2)
+            self.assertEqual(added.found_devices, ())
+            self.assertIn("No new devices", added.scan_message)
+        finally:
+            other.stop()
+
+    def test_overview_shows_what_each_saved_tv_is_playing(self) -> None:
+        other = MockRoku(name="Bedroom", serial="MOCKSERIAL002").start()
+        try:
+            self.backend.add_device(self.mock.address)
+            self.backend.launch_channel("12")
+            self.backend.add_device(other.address)
+            self.backend.launch_channel("837")
+            snapshot = self.backend.poll()
+            by_name = {item.name: item for item in snapshot.overviews}
+            self.assertEqual(set(by_name), {"Living Room", "Bedroom"})
+            self.assertEqual(by_name["Living Room"].now_playing.channel_name, "Netflix")
+            self.assertFalse(by_name["Living Room"].now_playing.title_known)
+            self.assertEqual(by_name["Bedroom"].now_playing.channel_name, "YouTube")
+            self.assertTrue(by_name["Bedroom"].selected)
+        finally:
+            other.stop()
+
+    def test_group_command_reaches_selected_tvs_only(self) -> None:
+        other = MockRoku(name="Bedroom", serial="MOCKSERIAL002").start()
+        third = MockRoku(name="Kitchen", serial="MOCKSERIAL003").start()
+        try:
+            living = self.backend.add_device(self.mock.address)
+            bedroom = self.backend.add_device(other.address)
+            kitchen = self.backend.add_device(third.address)
+            self.backend.send_key_to_devices(
+                [living.status.identity, bedroom.status.identity],
+                "Home",
+            )
+            self.assertIn("keypress:Home", self.mock.keys)
+            self.assertIn("keypress:Home", other.keys)
+            self.assertNotIn("keypress:Home", third.keys)
+            self.assertEqual(kitchen.status.name, "Kitchen")
+        finally:
+            other.stop()
+            third.stop()
+
+    def test_child_mode_is_enforced_on_every_tv_including_group_launch(self) -> None:
+        other = MockRoku(name="Bedroom", serial="MOCKSERIAL002").start()
+        try:
+            living = self.backend.add_device(self.mock.address)
+            bedroom = self.backend.add_device(other.address)
+            self.backend.launch_channel("12")
+            self.backend.select_device(living.status.identity)
+            self.backend.launch_channel("12")
+            self.backend.set_parent_pin("2468")
+            self.backend.set_allowed_channels(["23353"])
+            self.backend.set_child_mode(True)
+            snapshot = self.backend.poll()
+            self.assertEqual(self.mock.active_app_id, "")
+            self.assertEqual(other.active_app_id, "")
+            self.assertIn("keypress:Home", self.mock.keys)
+            self.assertIn("keypress:Home", other.keys)
+            self.assertEqual(len(snapshot.overviews), 2)
+            self.assertTrue(all(item.connected for item in snapshot.overviews))
+            with self.assertRaises(RokuError):
+                self.backend.launch_channel_on_devices(
+                    [living.status.identity, bedroom.status.identity],
+                    "12",
+                )
+            self.assertEqual(self.mock.launched, ["12"])
+            self.assertEqual(other.launched, ["12"])
+            self.backend.unlock_parent("2468")
+            self.backend.set_allowed_channels(["23353"])
+            with self.assertRaises(RokuError):
+                self.backend.launch_channel_on_devices(
+                    [living.status.identity, bedroom.status.identity],
+                    "23353",
+                )
+            self.assertEqual(self.mock.active_app_id, "")
+            self.assertEqual(other.active_app_id, "")
+        finally:
+            other.stop()
+
+    def test_saved_devices_and_parental_settings_survive_search(self) -> None:
+        root = Path(self.tmp.name)
+        devices_path = root / "devices.json"
+        parental_path = root / "parental.json"
+        self.backend.add_device(self.mock.address)
+        self.backend.set_parent_pin("1357")
+        self.backend.set_allowed_channels(["23353"])
+        before_devices = devices_path.read_text(encoding="utf-8")
+        before_parental = parental_path.read_text(encoding="utf-8")
+        self.backend.session.scan_targets = [("127.0.0.1", self.mock.port)]
+        self.backend.session.enable_ssdp = False
+        self.backend.scan()
+        reloaded_devices = DeviceStore(devices_path)
+        reloaded_parental = ParentalStore(parental_path)
+        self.assertEqual(len(reloaded_devices.devices), 1)
+        self.assertEqual(reloaded_devices.devices[0].serial, "MOCKSERIAL001")
+        self.assertTrue(reloaded_parental.settings.pin_set)
+        self.assertEqual(reloaded_parental.settings.allowed_app_ids, ["23353"])
+        self.assertIn("MOCKSERIAL001", before_devices)
+        self.assertIn("pin_hash", before_parental)
 
     def test_reconnect_after_device_returns(self) -> None:
         self.backend.add_device(self.mock.address)
@@ -201,6 +320,7 @@ class FrontendContractTests(unittest.TestCase):
         forbidden = (
             "roku_remote.backend.ecp",
             "roku_remote.backend.discovery",
+            "roku_remote.backend.network",
             "roku_remote.backend.store",
             "roku_remote.backend.parental",
             "roku_remote.ecp",

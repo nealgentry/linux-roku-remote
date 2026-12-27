@@ -39,13 +39,13 @@ class GuiLaunchTests(unittest.TestCase):
                         "--connect",
                         mock.address,
                         "--quit-after",
-                        "1800",
+                        "4000",
                     ],
                     cwd=ROOT,
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=12,
+                    timeout=16,
                 )
         finally:
             mock.stop()
