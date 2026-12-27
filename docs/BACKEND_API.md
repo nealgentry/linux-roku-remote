@@ -61,6 +61,10 @@ Every mutating call returns a `RemoteSnapshot`:
 | `play_youtube_video(video_id, identity=None)` | Start a video on a paired TV if parental rules allow it |
 | `set_youtube_disable_autoplay(enabled)` | Parent setting: turn YouTube autoplay off on paired TVs |
 | `approve_youtube_video(video_id)` | Parent approval for child mode |
+| `approve_current_youtube_video(identity=None)` | Approve the video currently identified on a TV |
+| `unapprove_youtube_video(video_id)` | Remove an approval and stop that video if child mode is on |
+| `approved_youtube_videos()` | Approved videos a child may start |
+| `set_youtube_approved_only(enabled)` | Parent setting: child mode plays only approved YouTube videos |
 | `install_google_client(path)` | Save the user's desktop OAuth client file |
 | `start_google_sign_in()` / `finish_google_sign_in()` | Read-only Google sign-in |
 | `youtube_playlists()` / `youtube_subscriptions()` / `youtube_liked_videos()` | Browse the signed-in account |
@@ -74,7 +78,9 @@ Child mode is enforced on every saved TV during `poll()`, including after a grou
 
 `youtube_home_on_finish` defaults to on, including when an older `parental.json` does not contain the key. Changing it requires the parent PIN. `watch_playback()` checks each saved TV on its own and sends Home only to the TV whose YouTube video finished.
 
-When a TV is paired and the Lounge connection is up, Home-on-finish uses the YouTube video ID and playback state, including a video change after playback. If the TV is not paired or Lounge disconnects, the Roku media-player check remains the fallback.
+When a TV is paired and the Lounge connection is up, Home-on-finish uses the YouTube video ID and playback state, including a video change after playback. If the TV is not paired or Lounge disconnects, the Roku media-player check remains the fallback for returning Home after a video ends.
+
+In child mode, `youtube_approved_only` defaults to on. YouTube playback is allowed only when Lounge is connected and the video being watched is on the parent approval list. Educational classification and unknown-title allowances do not override that rule. The YouTube menu may stay open with no video ID. A start from the approved list, including from Home, may wait up to 8 seconds for the approved ID even if Lounge still reports the previous ID. Repeated Play commands and later pauses do not extend that deadline. A known unapproved video ID is stopped promptly. Ads are recognized from Lounge `adPlaying` and ad-state events and judged by the content video ID. If an ad ID arrives first as a normal now-playing update, playback may stop and then resume when the ad event identifies approved content. An ad with no content video ID is stopped after 8 seconds. `watch_playback()` enforces this on every saved TV, including when Home-on-finish is off. Adult use stays unrestricted while child mode is off.
 
 YouTube credentials live under the config directory in `youtube/`, with directory mode `0700` and file mode `0600`. The backend does not put tokens in snapshots or error text. Pairing, disconnecting, approving videos, Google sign-in, and autoplay changes require the parent PIN when child mode is on or a PIN is set.
 
